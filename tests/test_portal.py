@@ -4,6 +4,7 @@
 
 The database is wiped at the start of each test. The tax engine is replaced by a fake.
 """
+from decimal import Decimal
 import os
 from datetime import date
 
@@ -363,3 +364,34 @@ def test_pages_are_served_with_security_headers(portal):
     assert api.headers["cache-control"] == "no-store"
     assert portal.client().get("/js/app.js").headers["cache-control"] == "no-cache"
     assert portal.client().get("/api/nope").status_code == 404
+
+
+def test_shape_includes_converted_amounts_and_filing_total():
+    import copy
+    from portal.engine import shape
+    s = copy.deepcopy(SUMMARY)
+    gb_usd = next(r for r in s["by_jurisdiction"] if r["country"] == "GB" and r["currency"] == "USD")
+    gb_usd["converted"] = {"currency": "GBP", "net_sales": "80.00", "tax_charged": "48.00", "refunded_tax": "0.00",
+                           "refund_tax_adjustments": "0.00", "net_tax": "48.00", "channel_liable_tax": "0.00",
+                           "rates": [{"source": "HMRC monthly rate", "period": "2026-10", "rate": "1.25", "quote": "USD per GBP 1"}]}
+    configured = [{"country": "US", "split_by_region": True, "filing_currency": "USD"},
+                  {"country": "GB", "split_by_region": False, "filing_currency": "GBP"}]
+    out = shape(s, configured, staff=False)
+    gb = next(c for c in out["countries"] if c["country"] == "GB")
+    other = gb["parts"][1]
+    assert other["currency"] == "USD" and Decimal(other["converted"]["net_tax"]) == Decimal("48.0000") and other["converted"]["rates"][0]["period"] == "2026-10"
+    ft = gb["filing_total"]
+    assert ft["currency"] == "GBP" and ft["complete"] and ft["converted_parts"] == 1 and ft["orders"] == 3
+    assert Decimal(ft["net_tax"]) == Decimal("64.0000") and Decimal(ft["net_sales"]) == Decimal("240.0000")
+    # Headline: GB counted once, in GBP; the USD bucket holds US only.
+    T = {t["currency"]: t for t in out["totals_by_currency"]}
+    assert Decimal(T["GBP"]["net_tax"]) == Decimal("64.0000") and T["GBP"]["orders"] == 3 and Decimal(T["USD"]["net_tax"]) == Decimal("698.3600")
+
+    # No rate: the part stays unconverted, the filing total says it is incomplete, nothing is guessed.
+    gb_usd["converted"] = {"currency": "GBP", "unavailable": "HMRC rates for October 2026 could not be fetched"}
+    out = shape(s, configured, staff=False)
+    gb = next(c for c in out["countries"] if c["country"] == "GB")
+    assert gb["parts"][1]["converted"]["unavailable"] and not gb["filing_total"]["complete"]
+    assert Decimal(gb["filing_total"]["net_tax"]) == Decimal("16.0000")
+    T = {t["currency"]: t for t in out["totals_by_currency"]}
+    assert Decimal(T["GBP"]["net_tax"]) == Decimal("16.0000") and Decimal(T["USD"]["net_tax"]) == Decimal("758.3600")

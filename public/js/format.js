@@ -106,9 +106,26 @@ function componentRows(components, currency) {
     ${td('', '')}${td('', '')}</tr>`).join('');
 }
 
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const trimRate = (r) => String(Number(r));
+/** "HMRC monthly rate, Oct 2026: 1.25 USD per GBP 1" */
+export function describeRate(x) {
+  const when = x.period ? `${MONTHS[Number(x.period.slice(5, 7)) - 1]} ${x.period.slice(0, 4)}` : formatDate(x.date);
+  return `${x.source}, ${when}: ${trimRate(x.rate)} ${x.quote}`;
+}
+
 /** A strip above a part charged in a currency other than the filing currency. */
-const otherCurrencyNote = (c, part) => `<div class="currency-note"><span class="status-chip approaching">Not converted</span>
-  Orders charged in ${esc(part.currency ?? 'an unknown currency')}, shown as charged. Not included in the ${esc(c.filing_currency ?? 'filing currency')} figures above.</div>`;
+function otherCurrencyNote(c, part) {
+  const conv = part.converted;
+  const charged = esc(part.currency ?? 'an unknown currency');
+  if (conv && !conv.unavailable) {
+    return `<div class="currency-note converted"><span class="status-chip registered">Converted</span>
+  <div class="currency-note-text">Orders charged in ${charged} are shown below as charged, and counted in the ${esc(conv.currency)} total above as net sales ${esc(formatMoney(conv.net_sales, conv.currency))}, tax collected ${esc(formatMoney(conv.tax_charged, conv.currency))}, tax refunded ${esc(formatMoney(conv.refunded_tax, conv.currency))} and net tax <b>${esc(formatMoney(conv.net_tax, conv.currency))}</b>.
+  <div class="muted">Rate used: ${conv.rates.map((x) => esc(describeRate(x))).join('; ')}</div></div></div>`;
+  }
+  return `<div class="currency-note"><span class="status-chip approaching">Not converted</span>
+  Orders charged in ${charged}, shown as charged. Not included in the ${esc(c.filing_currency ?? 'filing currency')} figures above.${conv?.unavailable ? ` <span class="muted">${esc(conv.unavailable)}.</span>` : ''}</div>`;
+}
 
 function splitPart(c, part) {
   const cur = part.currency;
@@ -145,8 +162,14 @@ function countryCard(c) {
   const body = (part) => (c.split_by_region ? splitPart(c, part) : singlePart(c, part));
   const extra = others.map((p) => otherCurrencyNote(c, p) + body(p)).join('');
   const sub = `${c.split_by_region ? 'By state or region' : 'By tax type and rate'} · Filed in ${c.filing_currency ?? 'store currency'}`;
+  const ft = c.filing_total;
+  const leftOver = others.filter((p) => !p.converted || p.converted.unavailable);
+  const headline = ft ? formatMoney(ft.net_tax, ft.currency) : formatMoney(main.net_tax, main.currency);
+  const subParts = [];
+  if (ft && ft.converted_parts) subParts.push('includes converted orders');
+  if (leftOver.length) subParts.push(`plus ${leftOver.map((p) => esc(formatMoney(p.net_tax, p.currency))).join(', ')} not converted`);
   const right = `<div class="card-head-right"><button class="btn-inline" data-action="download-csv" data-country="${esc(c.country)}" aria-label="Download ${esc(countryName(c.country))} as CSV">Download CSV</button>
-    <div class="card-total"><div class="card-total-num num">${esc(formatMoney(main.net_tax, main.currency))}</div><div class="card-sub">Net tax${others.length ? ` · plus ${others.map((p) => esc(formatMoney(p.net_tax, p.currency))).join(', ')} not converted` : ''}</div></div></div>`;
+    <div class="card-total"><div class="card-total-num num">${esc(headline)}</div><div class="card-sub">Net tax${subParts.length ? ` · ${subParts.join(' · ')}` : ''}</div></div></div>`;
   return `<section class="card list-card" data-country="${esc(c.country)}">${cardHead(c.split_by_region ? ICONS.flag : ICONS.globe, countryName(c.country), sub, right)}${body(main)}${extra}</section>`;
 }
 
@@ -184,13 +207,17 @@ export function salesTaxReport(report) {
     // Different currencies are never added together, so each gets its own figure.
     hero = `<div class="hero-stat"><div class="hero-stat-left"><div class="hero-stat-label">Net tax collected, by currency</div>
       <div class="hero-multi">${totals.map((t) => `<div class="hero-multi-num num">${esc(formatMoney(t.net_tax, t.currency))}</div>`).join('')}</div>
-      <div class="hero-stat-sub">${esc(period)}, after refunds. Each currency is shown as charged, not converted.</div></div>
+      <div class="hero-stat-sub">${esc(period)}, after refunds. Different currencies are never added together.</div></div>
       <div class="hero-stat-chips">${chip(orders, orders === 1 ? 'Order' : 'Orders')}</div></div>`;
   }
   const mp = totals.filter((t) => Number(t.marketplace_tax) > 0);
   const marketplace = mp.length ? `<div class="sync-note">${esc(mp.map((t) => formatMoney(t.marketplace_tax, t.currency)).join(' and '))} of the tax shown was collected and remitted by a marketplace on your behalf. It is included in the figures below and marked where it applies.</div>` : '';
-  const unconverted = report.countries.some((c) => c.parts.length > 1)
-    ? '<div class="sync-note stale">Some orders were charged in a currency other than the country\'s filing currency. They are shown separately as charged and marked "Not converted".</div>' : '';
+  const others = report.countries.flatMap((c) => c.parts.filter((p) => !p.in_filing_currency));
+  const failed = others.some((p) => !p.converted || p.converted.unavailable);
+  const unconverted = (failed
+    ? '<div class="sync-note stale">Some orders were charged in a currency other than the country\'s filing currency and could not be converted yet. They are shown separately as charged and marked "Not converted".</div>' : '')
+    + (others.some((p) => p.converted && !p.converted.unavailable)
+      ? '<div class="sync-note">Orders charged in another currency have been converted to the filing currency: at HMRC\'s monthly rate for UK returns, and at the ECB reference rate for the last day of the period otherwise. The rate used is shown on each country.</div>' : '');
   const cards = report.countries.map(countryCard).join('');
   const note = `<p class="foot-note">Periods use UTC dates. Sales are counted on the order date and refunds on the refund date. Amounts in a filing currency other than the store's are what the customer was charged, as recorded by Shopify. Taxable sales are worked back from the tax collected, so they can differ from net sales by a few cents.</p>`;
   return hero + marketplace + unconverted + cards + (report.review ? reviewCard(report.review) : '') + note;
@@ -205,7 +232,7 @@ const cell = (v) => { const t = String(v ?? ''); return /[",\r\n]/.test(t) ? `"$
 const amount = (v) => { const n = Number(v); if (v === '' || v == null || !Number.isFinite(n)) return ''; const t = String(v); const m = /^(-?\d+)(?:\.(\d+))?$/.exec(t); if (!m) return t; const dec = (m[2] ?? '').replace(/0+$/, ''); return `${m[1]}.${dec.padEnd(2, '0')}`; };
 const percent = (rate) => { const n = Number(rate); return Number.isFinite(n) ? String(Number((n * 100).toFixed(4))) : ''; };
 
-export const CSV_COLUMNS = ['Country', 'Country code', 'State / region', 'Row type', 'Tax name', 'Tax rate %', 'Orders', 'Net sales', 'Taxable sales', 'Tax collected', 'Tax refunded', 'Net tax', 'Of which collected by a marketplace', 'Currency', 'Filing currency', 'In filing currency', 'Period from', 'Period to'];
+export const CSV_COLUMNS = ['Country', 'Country code', 'State / region', 'Row type', 'Tax name', 'Tax rate %', 'Orders', 'Net sales', 'Taxable sales', 'Tax collected', 'Tax refunded', 'Net tax', 'Of which collected by a marketplace', 'Currency', 'Filing currency', 'In filing currency', 'Period from', 'Period to', 'Exchange rate used'];
 
 /**
  * The report as CSV text, for every country or just one. For each country and currency there is a
@@ -217,20 +244,34 @@ export const CSV_COLUMNS = ['Country', 'Country code', 'State / region', 'Row ty
 export function salesTaxCsv(report, country = null) {
   const { date_from: from, date_to: to } = report.period;
   const rows = [CSV_COLUMNS];
+  const rateText = (conv) => conv.rates.map(describeRate).join('; ');
   for (const c of report.countries) {
     if (country && c.country !== country) continue;
+    const line = (region, type, x, tail) => rows.push([countryName(c.country), c.country, region, type, '', '', x.orders ?? '', amount(x.net_sales), '', amount(x.tax_charged), amount(x.refunded_tax), amount(x.net_tax), amount(x.marketplace_tax), ...tail]);
     for (const part of c.parts) {
-      const tail = [part.currency, c.filing_currency, part.in_filing_currency ? 'Yes' : 'No, not converted', from, to];
-      const total = (region, type, x) => rows.push([countryName(c.country), c.country, region, type, '', '', x.orders, amount(x.net_sales), '', amount(x.tax_charged), amount(x.refunded_tax), amount(x.net_tax), amount(x.marketplace_tax), ...tail]);
+      const conv = part.converted;
+      const ok = conv && !conv.unavailable;
+      const status = part.in_filing_currency ? 'Yes' : ok ? 'No, converted (see the converted total row)' : `No, not converted${conv?.unavailable ? ` (${conv.unavailable})` : ''}`;
+      const tail = [part.currency, c.filing_currency, status, from, to, ''];
+      const convTail = ok ? [conv.currency, c.filing_currency, `Converted from ${part.currency}`, from, to, rateText(conv)] : null;
       const taxes = (region, list) => list.forEach((k) => rows.push([countryName(c.country), c.country, region, 'Tax', safeText(k.title), percent(k.rate), '', '', amount(k.taxable_sales), amount(k.tax), '', '', '', ...tail]));
-      total('', 'Country total', part);
+      line('', 'Country total', part, tail);
+      if (ok) line('', 'Country total, converted', { ...conv, orders: part.orders }, convTail);
       if (c.split_by_region) {
         for (const r of part.regions) {
           const name = safeText(regionName(c.country, r.region));
-          total(name, 'Region total', r);
+          line(name, 'Region total', r, tail);
+          if (r.converted && !r.converted.unavailable) {
+            line(name, 'Region total, converted', { ...r.converted, orders: r.orders }, [r.converted.currency, c.filing_currency, `Converted from ${part.currency}`, from, to, rateText(r.converted)]);
+          }
           taxes(name, r.components);
         }
       } else taxes('', part.components);
+    }
+    const ft = c.filing_total;
+    if (ft && ft.converted_parts) {
+      line('', ft.complete ? 'Filing total' : 'Filing total (incomplete)', ft,
+        [ft.currency, c.filing_currency, ft.complete ? 'Yes, including converted orders' : 'Excludes orders that could not be converted', from, to, '']);
     }
   }
   return rows.map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
