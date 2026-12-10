@@ -199,6 +199,12 @@ function syncDraft(tenantId) {
   const d = state.admin.drafts[tenantId];
   const name = document.getElementById(`name-${tenantId}`), shop = document.getElementById(`shop-${tenantId}`);
   if (d && name && shop) { d.name = name.value; d.shop_domain = shop.value; }
+  if (d) {
+    document.querySelectorAll(`[data-action="set-included"][data-tenant="${tenantId}"]`).forEach((el) => {
+      const c = d.countries[Number(el.dataset.index)];
+      if (c) c.vat_included_rate = el.value.trim() || null;
+    });
+  }
 }
 const syncAllDrafts = () => Object.keys(state.admin.drafts).forEach(syncDraft);
 function notify(tenant, text, extra = {}) { state.admin.notice = { tenant, text, ...extra }; paintMain(); }
@@ -304,6 +310,8 @@ root.addEventListener('change', (ev) => {
   } else if (el.dataset.action === 'set-currency') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_currency = el.value || null;
+  } else if (el.dataset.action === 'set-included') {
+    syncDraft(el.dataset.tenant);
   } else if (el.dataset.action === 'toggle-split') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].split_by_region = el.checked;

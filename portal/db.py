@@ -59,6 +59,8 @@ SCHEMA = [
 ADDED_COLUMNS = [
     # The currency the country's return is filed in. NULL means the store's own currency.
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_currency CHAR(3)",
+    # Percent VAT included in prices when Shopify charges none (e.g. 21.00); NULL = use what Shopify charged.
+    "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS vat_included_rate NUMERIC(5,2)",
 ]
 
 

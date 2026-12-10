@@ -393,3 +393,4 @@ table.data tr.sub-row:hover{background:transparent}
 .hero-multi{display:flex;flex-wrap:wrap;gap:6px 26px;margin:6px 0 4px}
 .hero-multi-num{font-size:30px;font-weight:800;color:#fff;letter-spacing:-.5px}
 .small-select{padding:5px 8px;font-size:12.5px;width:auto}
+.rate-input{width:56px;text-align:right}

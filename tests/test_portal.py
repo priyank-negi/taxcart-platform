@@ -71,8 +71,9 @@ class Portal:
             database_url=DB, engine_url="http://engine.invalid", engine_key="k", origins=("http://localhost",),
             session_days=7, cookie_secure=False, bootstrap_email=ADMIN[0], bootstrap_password=ADMIN[1])
 
-        def fake_fetch(_settings, shop, date_from, date_to, countries, split, filing=None):
+        def fake_fetch(_settings, shop, date_from, date_to, countries, split, filing=None, included=None):
             self.engine_calls.append((shop, date_from, date_to, countries, split, filing))
+            self.included_calls = getattr(self, "included_calls", []) + [included]
             if self.engine_error:
                 raise self.engine_error
             return SUMMARY
@@ -213,8 +214,8 @@ def test_staff_sets_up_a_client(portal):
     tid = make_tenant(staff)
     t = staff.get("/api/admin/tenants").json()["tenants"][0]
     assert t["id"] == tid and t["shop_domain"] == "shop-a.myshopify.com"
-    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None},
-                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP"}]
+    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None},
+                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None}]
     added = staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "Owner@Acme.test"}, headers=H).json()
     assert added["email"] == "owner@acme.test" and len(added["temporary_password"]) >= 12
     assert [u["email"] for u in added["tenant"]["users"]] == ["owner@acme.test"]
@@ -228,6 +229,8 @@ def test_staff_sets_up_a_client(portal):
     {"shop_domain": "evil.example.com"}, {"shop_domain": "a b.myshopify.com"},
     {"countries": [{"country": "USA"}]}, {"countries": [{"country": "US"}, {"country": "us"}]},
     {"countries": "US"}, {"name": ""}, {"countries": [{"country": "GB", "filing_currency": "POUND"}]},
+    {"countries": [{"country": "NL", "vat_included_rate": "abc"}]}, {"countries": [{"country": "NL", "vat_included_rate": 0}]},
+    {"countries": [{"country": "NL", "vat_included_rate": 120}]}, {"countries": [{"country": "NL", "vat_included_rate": "21.123"}]},
 ])
 def test_bad_setup_values_are_rejected(portal, payload):
     staff = portal.staff()
@@ -395,3 +398,30 @@ def test_shape_includes_converted_amounts_and_filing_total():
     assert Decimal(gb["filing_total"]["net_tax"]) == Decimal("16.0000")
     T = {t["currency"]: t for t in out["totals_by_currency"]}
     assert Decimal(T["GBP"]["net_tax"]) == Decimal("16.0000") and Decimal(T["USD"]["net_tax"]) == Decimal("758.3600")
+
+
+def test_vat_included_rate_is_saved_and_sent_to_the_engine(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff)
+    r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21%"}]})
+    assert r.status_code == 200, r.text
+    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00"}]
+    assert staff.get(f"/api/reports/sales-tax?tenant={tid}&date_from=2026-10-01&date_to=2026-10-31", headers=H).status_code == 200
+    assert portal.included_calls[-1] == {"NL": "21.00"}
+
+
+def test_shape_shows_vat_worked_out_of_prices():
+    from portal.engine import shape
+    s = {"date_from": "2026-10-01", "date_to": "2026-10-31", "currencies": ["EUR"], "by_component": [], "totals_by_currency": [],
+         "exceptions": {"missing_destination": [], "untaxed": [], "refund_mismatch": []}, "outside_selection": [],
+         "by_jurisdiction": [{"country": "NL", "province": None, "currency": "EUR", "filing_currency": "EUR",
+                              "in_filing_currency": True, "orders": 2, "net_sales": "150.00", "tax_charged": "31.50",
+                              "refunds": 1, "refunded_tax": "10.50", "refund_tax_adjustments": "0", "net_tax": "21.00",
+                              "channel_liable_tax": "0", "worked_out_tax": "31.50", "worked_out_taxable": "150.00",
+                              "worked_out_refunded_tax": "10.50"}]}
+    out = shape(s, [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00"}], staff=False)
+    part = out["countries"][0]["parts"][0]
+    assert part["worked_out"] == {"rate": "21.00", "tax": "31.50", "taxable_sales": "150.00", "refunded_tax": "10.50"}
+    comp = part["components"][-1]
+    assert comp["worked_out"] and Decimal(comp["rate"]) == Decimal("0.21") and comp["tax"] == "31.50"

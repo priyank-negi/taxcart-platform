@@ -114,6 +114,16 @@ export function describeRate(x) {
   return `${x.source}, ${when}: ${trimRate(x.rate)} ${x.quote}`;
 }
 
+/** Says that VAT was worked out of VAT-inclusive prices, because Shopify charged none. */
+function workedOutNote(part) {
+  const w = part.worked_out;
+  if (!w) return '';
+  const rate = w.rate ? `${Number(w.rate)}%` : 'the set rate';
+  return `<div class="currency-note converted"><span class="status-chip registered">Worked out</span>
+  <div class="currency-note-text">Shopify charged no VAT on some orders, and prices include VAT, so ${esc(formatMoney(w.tax, part.currency))} of VAT was worked out of the prices paid at ${esc(rate)}${_d(w.refunded_tax) ? `, less ${esc(formatMoney(w.refunded_tax, part.currency))} on refunds` : ''}. Each order is rounded to the cent.</div></div>`;
+}
+const _d = (v) => Number(v || 0) !== 0;
+
 /** A strip above a part charged in a currency other than the filing currency. */
 function otherCurrencyNote(c, part) {
   const conv = part.converted;
@@ -159,7 +169,7 @@ function singlePart(c, part) {
 
 function countryCard(c) {
   const [main, ...others] = c.parts;
-  const body = (part) => (c.split_by_region ? splitPart(c, part) : singlePart(c, part));
+  const body = (part) => workedOutNote(part) + (c.split_by_region ? splitPart(c, part) : singlePart(c, part));
   const extra = others.map((p) => otherCurrencyNote(c, p) + body(p)).join('');
   const sub = `${c.split_by_region ? 'By state or region' : 'By tax type and rate'} · Filed in ${c.filing_currency ?? 'store currency'}`;
   const ft = c.filing_total;
@@ -300,6 +310,7 @@ export function clientCard(t, draft, options, notice) {
       <label class="check"><input type="checkbox" data-action="toggle-split" data-tenant="${id}" data-index="${i}" ${c.split_by_region ? 'checked' : ''}> By state or region</label>
       <label class="check">Filed in <select class="filter-select small-select" data-action="set-currency" data-tenant="${id}" data-index="${i}" aria-label="Filing currency for ${esc(countryName(c.country))}">
         <option value="" ${c.filing_currency ? '' : 'selected'}>Store currency</option>${currencyOptions().map((code) => `<option value="${esc(code)}" ${c.filing_currency === code ? 'selected' : ''}>${esc(code)}</option>`).join('')}</select></label>
+      <label class="check" title="Use when the client's prices include VAT but Shopify charges none. VAT is then worked out of the price on orders with no tax.">Prices include VAT <input class="filter-select small-select rate-input" type="text" inputmode="decimal" maxlength="6" placeholder="no" data-action="set-included" data-tenant="${id}" data-index="${i}" value="${esc(c.vat_included_rate ? String(Number(c.vat_included_rate)) : '')}" aria-label="VAT rate included in prices for ${esc(countryName(c.country))}, in percent"> %</label>
       <button class="link-btn" data-action="remove-country" data-tenant="${id}" data-index="${i}">Remove</button></div>`).join('');
   const taken = new Set(draft.countries.map((c) => c.country));
   const select = `<select class="filter-select" id="add-country-${id}" aria-label="Country to add"><option value="">Choose a country…</option>${options.filter((o) => !taken.has(o.code)).map((o) => `<option value="${esc(o.code)}">${esc(o.name)}</option>`).join('')}</select>`;

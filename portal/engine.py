@@ -19,12 +19,14 @@ class EngineError(Exception):
         self.status = status
 
 
-def fetch_summary(settings, shop, date_from, date_to, countries, split, filing=None):
-    """filing: {country: currency its return is filed in}; countries left out use the store's currency."""
+def fetch_summary(settings, shop, date_from, date_to, countries, split, filing=None, included=None):
+    """filing: {country: currency its return is filed in}; countries left out use the store's currency.
+    included: {country: percent}: prices include VAT at that rate where Shopify charged none."""
     query = urllib.parse.urlencode({
         "shop": shop, "date_from": date_from.isoformat(), "date_to": date_to.isoformat(),
         "countries": ",".join(countries), "split": ",".join(split),
         "filing": ",".join(f"{c}:{cur}" for c, cur in (filing or {}).items()),
+        "included": ",".join(f"{c}:{format(Decimal(str(r)).normalize(), 'f')}" for c, r in (included or {}).items()),
     })
     req = urllib.request.Request(f"{settings.engine_url}/reports/summary?{query}",
                                  headers={"X-Internal-Key": settings.engine_key})
@@ -130,6 +132,14 @@ def shape(summary, configured, staff):
             if not mine and cur != filing:
                 continue
             part = {"currency": cur, "in_filing_currency": cur == filing, **_money_block(mine)}
+            worked = sum((_d(r.get("worked_out_tax")) for r in mine), Decimal(0))
+            if worked or sum((_d(r.get("worked_out_refunded_tax")) for r in mine), Decimal(0)):
+                part["worked_out"] = {
+                    "rate": entry.get("vat_included_rate"),
+                    "tax": _s(worked),
+                    "taxable_sales": _s(sum((_d(r.get("worked_out_taxable")) for r in mine), Decimal(0))),
+                    "refunded_tax": _s(sum((_d(r.get("worked_out_refunded_tax")) for r in mine), Decimal(0))),
+                }
             if cur != filing:
                 part["converted"] = _converted(mine)
             if split:
@@ -141,7 +151,14 @@ def shape(summary, configured, staff):
                     **({"converted": _converted([r])} if cur != filing else {}),
                 } for r in mine]
             else:
-                part["components"] = components.get((code, None, cur), [])
+                part["components"] = list(components.get((code, None, cur), []))
+                if part.get("worked_out") and _d(part["worked_out"]["tax"]):
+                    rate = part["worked_out"]["rate"]
+                    part["components"].append({
+                        "title": "VAT included in prices (worked out)",
+                        "rate": format(_d(rate) / 100, "f") if rate else None,
+                        "taxable_sales": part["worked_out"]["taxable_sales"],
+                        "tax": part["worked_out"]["tax"], "worked_out": True})
             parts.append(part)
         countries.append({"country": code, "split_by_region": split, "filing_currency": filing,
                           "parts": parts, "filing_total": _filing_total(filing, parts)})
