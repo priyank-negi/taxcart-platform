@@ -52,6 +52,10 @@ SCHEMA = [
       actor_user_id UUID,
       action TEXT NOT NULL,
       detail JSONB NOT NULL DEFAULT '{}'::jsonb)""",
+    # One row per staff password reset applied from the environment, so each is applied once.
+    """CREATE TABLE IF NOT EXISTS staff_resets (
+      fingerprint TEXT PRIMARY KEY,
+      applied_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
 ]
 
 

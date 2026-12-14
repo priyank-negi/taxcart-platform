@@ -425,3 +425,31 @@ def test_shape_shows_vat_worked_out_of_prices():
     assert part["worked_out"] == {"rate": "21.00", "tax": "31.50", "taxable_sales": "150.00", "refunded_tax": "10.50"}
     comp = part["components"][-1]
     assert comp["worked_out"] and Decimal(comp["rate"]) == Decimal("0.21") and comp["tax"] == "31.50"
+
+
+def test_staff_password_reset_from_environment(portal):
+    staff = portal.staff()                      # password now "a-much-better-password"
+    c = portal.client()
+    for _ in range(6):                          # lock the account out
+        c.post("/api/auth/login", json={"email": ADMIN[0], "password": "wrong-password-xx"}, headers=H)
+    def boot(email, password):
+        return create_app(config.Settings(
+            database_url=DB, engine_url="http://e", engine_key="k", origins=("http://localhost",),
+            session_days=7, cookie_secure=False, bootstrap_email="", bootstrap_password="",
+            reset_email=email, reset_password=password))
+    boot(ADMIN[0].upper(), "recovery-password-123")
+    assert staff.get("/api/session").status_code == 401           # old sessions signed out
+    app = TestClient(portal.app, base_url="http://localhost")
+    r = app.post("/api/auth/login", json={"email": ADMIN[0], "password": "recovery-password-123"}, headers=H)
+    assert r.status_code == 200 and r.json()["must_change_password"], r.text
+    assert app.post("/api/auth/change-password", headers=H, json={
+        "current_password": "recovery-password-123", "new_password": "my-new-staff-password"}).status_code == 200
+    boot(ADMIN[0], "recovery-password-123")                       # restart: applied once only
+    assert app.post("/api/auth/login", json={"email": ADMIN[0], "password": "my-new-staff-password"},
+                    headers=H).status_code == 200
+    with pytest.raises(RuntimeError):                             # weak reset password refused
+        boot(ADMIN[0], "short")
+    tid = make_tenant(app)
+    portal.client_login(app, tid, "client@acme.test")
+    with pytest.raises(RuntimeError):                             # never turns a client login into staff
+        boot("client@acme.test", "recovery-password-456")

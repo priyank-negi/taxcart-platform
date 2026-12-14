@@ -24,6 +24,8 @@ class Settings:
     cookie_secure: bool
     bootstrap_email: str
     bootstrap_password: str
+    reset_email: str = ""
+    reset_password: str = ""
 
 
 def load():
@@ -42,4 +44,6 @@ def load():
         cookie_secure=any(o.startswith("https://") for o in origins),
         bootstrap_email=os.environ.get("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower(),
         bootstrap_password=os.environ.get("BOOTSTRAP_ADMIN_PASSWORD", ""),
+        reset_email=os.environ.get("STAFF_RESET_EMAIL", "").strip().lower(),
+        reset_password=os.environ.get("STAFF_RESET_PASSWORD", ""),
     )

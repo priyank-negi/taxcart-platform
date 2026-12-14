@@ -1,4 +1,5 @@
 """Taxcart client portal: sign-in, client setup for staff, and the sales and tax report."""
+import hashlib
 import json
 import logging
 import re
@@ -44,6 +45,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
     settings = settings or config.load()
     db.migrate(settings.database_url)
     _bootstrap_admin(settings)
+    _staff_reset(settings)
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def connect():
@@ -409,6 +411,43 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
 
     app.mount("/", StaticFiles(directory=PUBLIC_DIR, html=True), name="public")
     return app
+
+
+def _staff_reset(settings):
+    """Recover a staff login from the environment (STAFF_RESET_EMAIL + STAFF_RESET_PASSWORD).
+
+    Sets that staff user's password (creating the staff user if the email has no login),
+    forces a new password at next sign-in, clears its lockout and signs out its sessions.
+    Each email + password pair is applied once, so restarts do not reset it again.
+    Remove both variables after signing in.
+    """
+    email, password = settings.reset_email.strip().lower(), settings.reset_password
+    if not email or not password:
+        return
+    problem = security.password_problem(password, email)
+    if problem:
+        raise RuntimeError(f"STAFF_RESET_PASSWORD is not acceptable: {problem}")
+    fingerprint = hashlib.sha256(f"{email}\0{password}".encode()).hexdigest()
+    with db.connect(settings.database_url) as conn:
+        if conn.execute("SELECT 1 FROM staff_resets WHERE fingerprint = %s", (fingerprint,)).fetchone():
+            return
+        row = conn.execute("SELECT id, is_staff FROM users WHERE email = %s", (email,)).fetchone()
+        hashed = security.hash_password(password)
+        if row and not row["is_staff"]:
+            raise RuntimeError("STAFF_RESET_EMAIL belongs to a client login, not a staff login")
+        if row:
+            uid = row["id"]
+            conn.execute("UPDATE users SET password_hash = %s, must_change_password = true, disabled = false "
+                         "WHERE id = %s", (hashed, uid))
+            conn.execute("DELETE FROM sessions WHERE user_id = %s", (uid,))
+        else:
+            uid = conn.execute("INSERT INTO users (email, password_hash, is_staff, must_change_password) "
+                               "VALUES (%s, %s, true, true) RETURNING id", (email, hashed)).fetchone()["id"]
+        conn.execute("DELETE FROM login_attempts WHERE email_key = %s", (security.email_key(email),))
+        conn.execute("INSERT INTO staff_resets (fingerprint) VALUES (%s)", (fingerprint,))
+        conn.execute("INSERT INTO audit_log (actor_user_id, action, detail) VALUES (%s, 'staff.reset_from_env', '{}')",
+                     (uid,))
+    logger.warning(f"Staff password reset applied from the environment for user {uid}; remove STAFF_RESET_* now.")
 
 
 def _bootstrap_admin(settings):
