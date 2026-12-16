@@ -5,10 +5,13 @@ import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, sale
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
 const freshPassword = () => ({ busy: false, error: '' });
+const freshForgot = (email = '') => ({ busy: false, error: '', sent: '', email });
 
 const state = {
-  screen: 'boot', // boot | login | password | app
+  screen: 'boot', // boot | login | forgot | reset | password | app
   login: freshLogin(),
+  forgot: freshForgot(),
+  resetToken: '',
   password: freshPassword(),
   session: null,
   tenantId: null,
@@ -60,8 +63,37 @@ function renderLogin() {
     <div class="field-box">${ICONS.key}<input id="password" name="password" type="password" autocomplete="current-password" required></div>
     ${err}${info}
     <button class="btn btn-primary" type="submit" ${l.busy ? 'disabled' : ''}>${l.busy ? 'Signing in…' : 'Sign in'}</button>
-    <p class="otp-note">Access is by invitation. If you have forgotten your password, ask your Taxcart representative to reset it.</p>
+    <button class="btn btn-ghost" type="button" data-action="forgot">Forgot your password?</button>
+    <p class="otp-note">Access is by invitation. Your Taxcart representative can set up a login for you.</p>
   </form>`);
+}
+
+function renderForgot() {
+  const f = state.forgot;
+  const err = f.error ? `<div class="form-error" role="alert">${esc(f.error)}</div>` : '';
+  const sent = f.sent ? `<div class="form-info" role="status">${esc(f.sent)}</div>` : '';
+  return loginShell('Reset your password', 'Enter the email you sign in with and we will email you a link to choose a new password.', `<form id="forgot-form" novalidate>
+    <label class="field-label" for="email">Email</label>
+    <div class="field-box">${ICONS.mail}<input id="email" name="email" type="email" inputmode="email" autocomplete="username" placeholder="you@company.com" value="${esc(f.email)}" required autofocus></div>
+    ${err}${sent}
+    <button class="btn btn-primary" type="submit" ${f.busy ? 'disabled' : ''}>${f.busy ? 'Sending…' : (f.sent ? 'Send another link' : 'Email me a link')}</button>
+    <button class="btn btn-ghost" type="button" data-action="back-to-login">Back to sign in</button>
+  </form>`);
+}
+
+function resetForm() {
+  const p = state.password;
+  const err = p.error ? `<div class="form-error" role="alert">${esc(p.error)}</div>` : '';
+  return `<form id="reset-form" novalidate>
+    <label class="field-label" for="new">New password</label>
+    <div class="field-box">${ICONS.key}<input id="new" name="new" type="password" autocomplete="new-password" minlength="12" required autofocus></div>
+    <label class="field-label" for="again">New password again</label>
+    <div class="field-box">${ICONS.key}<input id="again" name="again" type="password" autocomplete="new-password" minlength="12" required></div>
+    ${err}
+    <button class="btn btn-primary" type="submit" ${p.busy ? 'disabled' : ''}>${p.busy ? 'Saving…' : 'Save new password'}</button>
+    <p class="otp-note">Use at least 12 characters. A few unrelated words work well.</p>
+    <button class="btn btn-ghost" type="button" data-action="forgot">Ask for a new link</button>
+  </form>`;
 }
 
 function passwordForm(forced) {
@@ -222,6 +254,14 @@ function chooseDefaults() {
 }
 
 async function boot() {
+  // A reset link carries its token after #reset= so it never reaches server logs. Take it out of the address bar.
+  const m = location.hash.match(/^#reset=([A-Za-z0-9_-]{20,200})$/);
+  if (m) {
+    state.resetToken = m[1];
+    history.replaceState(null, '', location.pathname + location.search);
+    state.password = freshPassword();
+    return setScreen('reset');
+  }
   try {
     state.session = await api.session();
     if (state.session.user.must_change_password) { state.password = freshPassword(); return setScreen('password'); }
@@ -238,6 +278,8 @@ async function boot() {
 
 function render() {
   root.innerHTML = state.screen === 'login' ? renderLogin()
+    : state.screen === 'forgot' ? renderForgot()
+    : state.screen === 'reset' ? loginShell('Choose a new password', 'Choose a new password for your Taxcart login. You will be signed in straight after.', resetForm())
     : state.screen === 'password' ? loginShell('Choose your password', 'You signed in with a temporary password. Choose your own to continue.', passwordForm(true))
     : state.screen === 'app' ? renderShell()
     : '<div class="loading" role="status">Loading…</div>';
@@ -274,12 +316,42 @@ async function submitPassword(form) {
   } catch (e) { fail(e.message); }
 }
 
+async function submitForgot(form) {
+  const f = state.forgot;
+  if (f.busy) return;
+  const email = form.elements.email.value.trim();
+  if (!email) { Object.assign(f, { email, error: 'Enter the email you sign in with.', sent: '' }); return render(); }
+  Object.assign(f, { email, busy: true, error: '' }); render();
+  try {
+    const r = await api.forgot(email);
+    Object.assign(f, { busy: false, sent: r.message });
+  } catch (e) { Object.assign(f, { busy: false, error: e.message, sent: '' }); }
+  render();
+}
+
+async function submitReset(form) {
+  const p = state.password;
+  if (p.busy) return;
+  const next = form.elements.new.value, again = form.elements.again.value;
+  const fail = (error) => { Object.assign(p, { busy: false, error }); render(); };
+  if (!next) return fail('Enter a new password.');
+  if (next !== again) return fail('The two passwords do not match.');
+  Object.assign(p, { busy: true, error: '' }); render();
+  try {
+    await api.resetPassword(state.resetToken, next);
+    state.resetToken = ''; state.password = freshPassword();
+    await boot();
+  } catch (e) { fail(e.message); }
+}
+
 root.addEventListener('submit', async (ev) => {
   ev.preventDefault();
   const form = ev.target;
   syncAllDrafts();
   if (form.id === 'login-form') return submitLogin(form);
   if (form.id === 'password-form') return submitPassword(form);
+  if (form.id === 'forgot-form') return submitForgot(form);
+  if (form.id === 'reset-form') return submitReset(form);
   if (form.id === 'add-client') {
     const name = form.elements.name.value.trim();
     if (!name) return notify(null, 'Enter the company name.', { error: true });
@@ -324,6 +396,8 @@ root.addEventListener('click', async (ev) => {
   const a = el.dataset.action, id = el.dataset.tenant, admin = state.admin;
   syncAllDrafts(); // keep anything typed in the client cards before this action repaints them
   if (a === 'reload') location.reload();
+  else if (a === 'forgot') { state.forgot = freshForgot(document.getElementById('email')?.value.trim() ?? state.login.email); setScreen('forgot'); }
+  else if (a === 'back-to-login') { state.login = freshLogin(); state.login.email = state.forgot.email; setScreen('login'); }
   else if (a === 'retry') load();
   else if (a === 'nav') { state.view = el.dataset.view; state.password = freshPassword(); admin.notice = null; render(); load(); }
   else if (a === 'apply-period') {
@@ -380,5 +454,8 @@ async function loadClientsQuietly() {
   const { tenants } = await api.admin.tenants();
   tenants.forEach((t) => putTenant(t, true));
 }
+
+// A reset link opened in a tab that already has the portal open.
+window.addEventListener('hashchange', () => { if (location.hash.startsWith('#reset=')) boot(); });
 
 boot();

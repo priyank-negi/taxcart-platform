@@ -56,6 +56,8 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
     login: (email, password) => send('POST', '/api/auth/login', { email, password }, { session: false }),
     logout: () => send('POST', '/api/auth/logout', {}, { session: false }),
     changePassword: (current_password, new_password) => send('POST', '/api/auth/change-password', { current_password, new_password }, { session: false }),
+    forgot: (email) => send('POST', '/api/auth/forgot', { email }, { session: false }),
+    resetPassword: (token, new_password) => send('POST', '/api/auth/reset', { token, new_password }, { session: false }),
     session: () => call('/api/session'),
     salesTax: ({ tenant, from, to }) => call(`/api/reports/sales-tax?${qs({ tenant, date_from: from, date_to: to })}`),
     admin: {

@@ -453,3 +453,54 @@ def test_staff_password_reset_from_environment(portal):
     portal.client_login(app, tid, "client@acme.test")
     with pytest.raises(RuntimeError):                             # never turns a client login into staff
         boot("client@acme.test", "recovery-password-456")
+
+
+def test_forgot_password_emails_a_one_time_link(portal, monkeypatch):
+    from portal import mailer
+    sent = []
+    monkeypatch.setattr(mailer, "send", lambda _s, to, subject, text, html: sent.append((to, text)) or True)
+    staff = portal.staff()
+    tid = make_tenant(staff)
+    client = portal.client_login(staff, tid, "client@acme.test")
+    c = portal.client()
+    for _ in range(6):                                            # locked out by wrong passwords
+        c.post("/api/auth/login", json={"email": "client@acme.test", "password": "wrong-password-xx"}, headers=H)
+
+    unknown = c.post("/api/auth/forgot", json={"email": "nobody@acme.test"}, headers=H)
+    r = c.post("/api/auth/forgot", json={"email": "Client@Acme.test"}, headers=H)
+    assert r.status_code == unknown.status_code == 200
+    assert r.json() == unknown.json()                             # same answer either way
+    assert [to for to, _ in sent] == ["client@acme.test"]
+    token = sent[0][1].split("#reset=")[1].split()[0]
+    assert "http://localhost/#reset=" in sent[0][1]
+
+    assert c.post("/api/auth/reset", json={"token": token, "new_password": "short"}, headers=H).json()["error"]["code"] == "weak_password"
+    r = c.post("/api/auth/reset", json={"token": token, "new_password": "reset-by-email-password"}, headers=H)
+    assert r.status_code == 200, r.text
+    s = c.get("/api/session").json()
+    assert s["user"]["email"] == "client@acme.test" and not s["user"]["must_change_password"]
+    assert client.get("/api/session").status_code == 401         # other devices signed out
+    again = c.post("/api/auth/reset", json={"token": token, "new_password": "another-password-here"}, headers=H)
+    assert again.json()["error"]["code"] == "invalid_link"        # one use only
+    fresh = portal.client()
+    assert fresh.post("/api/auth/login", json={"email": "client@acme.test", "password": "reset-by-email-password"},
+                      headers=H).status_code == 200               # lockout cleared
+
+    # A newer link replaces an older one; at most three emails an hour per address.
+    for _ in range(4):
+        c.post("/api/auth/forgot", json={"email": "client@acme.test"}, headers=H)
+    assert len(sent) == 3
+    older, newest = sent[1][1].split("#reset=")[1].split()[0], sent[2][1].split("#reset=")[1].split()[0]
+    assert c.post("/api/auth/reset", json={"token": older, "new_password": "older-link-password"}, headers=H).status_code == 400
+    assert c.post("/api/auth/reset", json={"token": newest, "new_password": "newest-link-password"}, headers=H).status_code == 200
+
+    # Disabled logins get no email, and a link from another site is refused.
+    assert c.post("/api/auth/forgot", json={"email": "x@y.z"}, headers={"Origin": "http://localhost"}).status_code == 403
+    assert c.post("/api/auth/forgot", json={"email": "not-an-email"}, headers=H).status_code == 400
+
+
+def test_mailer_without_a_key_sends_nothing():
+    from portal import mailer
+    s = config.Settings(database_url="", engine_url="", engine_key="", origins=("http://localhost",), session_days=7,
+                        cookie_secure=False, bootstrap_email="", bootstrap_password="")
+    assert mailer.send(s, "a@b.c", "x", "y", "<p>y</p>") is False

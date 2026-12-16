@@ -56,6 +56,20 @@ SCHEMA = [
     """CREATE TABLE IF NOT EXISTS staff_resets (
       fingerprint TEXT PRIMARY KEY,
       applied_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+    # Emailed "forgot password" links. Only a hash of the link's token is stored.
+    """CREATE TABLE IF NOT EXISTS password_resets (
+      token_hash TEXT PRIMARY KEY,
+      user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ)""",
+    # Every "forgot password" request, to limit how often links can be asked for.
+    """CREATE TABLE IF NOT EXISTS reset_requests (
+      id BIGSERIAL PRIMARY KEY,
+      email_key TEXT NOT NULL,
+      ip TEXT,
+      at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+    "CREATE INDEX IF NOT EXISTS reset_requests_at ON reset_requests (at)",
 ]
 
 

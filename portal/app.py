@@ -7,13 +7,13 @@ from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import UniqueViolation
 
-from . import config, db, engine, security
+from . import config, db, engine, mailer, security
 
 logger = logging.getLogger("portal")
 COOKIE = "tc_session"
@@ -22,6 +22,11 @@ SHOP_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.myshopify\.com$")
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_REPORT_DAYS = 400
+RESET_MINUTES = 30            # how long an emailed reset link works
+RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
+RESET_PER_IP_HOUR = 20        # reset requests one network can make per hour
+FORGOT_MESSAGE = ("If that email has a Taxcart login, we have sent it a link to choose a new password. "
+                  "The link works for 30 minutes. Check your spam folder if it does not arrive.")
 
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; "
        "font-src https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self'; "
@@ -211,6 +216,93 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             audit(conn, user["id"], "password.changed")
         response = JSONResponse({"ok": True})
         set_cookie(response, token)
+        return response
+
+    # ------------------------------------------------------------ forgot password
+    def reset_email(link):
+        text = ("Hi,\n\nSomeone asked to reset the password for your Taxcart login. If that was you, "
+                f"open this link to choose a new password:\n\n{link}\n\n"
+                f"The link works for {RESET_MINUTES} minutes and can be used once.\n\n"
+                "If you did not ask for this, you can ignore this email. Your password stays the same.\n\n"
+                "The Taxcart team")
+        html = ("<p>Hi,</p><p>Someone asked to reset the password for your Taxcart login. "
+                "If that was you, use the button below to choose a new password.</p>"
+                f'<p><a href="{link}" style="display:inline-block;background:#111;color:#fff;padding:10px 18px;'
+                'border-radius:6px;text-decoration:none">Choose a new password</a></p>'
+                f"<p>The link works for {RESET_MINUTES} minutes and can be used once.</p>"
+                "<p>If you did not ask for this, you can ignore this email. Your password stays the same.</p>"
+                "<p>The Taxcart team</p>")
+        return text, html
+
+    @app.post("/api/auth/forgot")
+    async def forgot_password(request: Request, background: BackgroundTasks):
+        data = await body(request)
+        email = str(data.get("email", "")).strip().lower()
+        if not EMAIL_RE.match(email) or len(email) > 254:
+            raise ApiError(400, "bad_request", "Enter the email address you sign in with.")
+        ip = client_ip(request)
+        key = security.email_key(email)
+        origin = (request.headers.get("origin") or "").rstrip("/")
+        base = origin if origin in settings.origins else settings.origins[0]
+        with connect() as conn:
+            counts = conn.execute(
+                """SELECT count(*) FILTER (WHERE email_key = %(k)s) AS by_email,
+                          count(*) FILTER (WHERE ip = %(ip)s) AS by_ip
+                   FROM reset_requests WHERE at > now() - interval '1 hour' AND (email_key = %(k)s OR ip = %(ip)s)""",
+                {"k": key, "ip": ip}).fetchone()
+            if counts["by_ip"] >= RESET_PER_IP_HOUR:
+                raise ApiError(429, "too_many_attempts", "Too many requests. Please wait a while and try again.")
+            conn.execute("INSERT INTO reset_requests (email_key, ip) VALUES (%s, %s)", (key, ip))
+            conn.execute("DELETE FROM reset_requests WHERE at < now() - interval '1 day'")
+            user = conn.execute("SELECT id, disabled FROM users WHERE email = %s", (email,)).fetchone()
+            link = None
+            # The same answer is given whether or not the address has a login.
+            if user and not user["disabled"] and counts["by_email"] < RESET_PER_EMAIL_HOUR:
+                token = security.new_session_token()
+                conn.execute("DELETE FROM password_resets WHERE user_id = %s AND used_at IS NULL", (user["id"],))
+                conn.execute("INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
+                             (security.token_hash(token), user["id"],
+                              datetime.now(timezone.utc) + timedelta(minutes=RESET_MINUTES)))
+                audit(conn, user["id"], "password.reset_requested")
+                link = f"{base}/#reset={token}"
+        if link:
+            text, html = reset_email(link)
+            # Sent after the answer goes out, so the timing does not reveal which addresses have logins.
+            background.add_task(mailer.send, settings, email, "Reset your Taxcart password", text, html)
+        return {"ok": True, "message": FORGOT_MESSAGE}
+
+    @app.post("/api/auth/reset")
+    async def reset_password(request: Request):
+        data = await body(request)
+        token, new = data.get("token"), data.get("new_password")
+        if not isinstance(token, str) or not token or len(token) > 200:
+            raise ApiError(400, "invalid_link", "This reset link is not valid. Ask for a new one.")
+        with connect() as conn:
+            row = conn.execute(
+                """SELECT r.user_id, u.email, u.disabled FROM password_resets r JOIN users u ON u.id = r.user_id
+                   WHERE r.token_hash = %s AND r.used_at IS NULL AND r.expires_at > now()""",
+                (security.token_hash(token),)).fetchone()
+            if not row or row["disabled"]:
+                raise ApiError(400, "invalid_link", "This reset link has expired or was already used. Ask for a new one.")
+            problem = security.password_problem(new, row["email"])
+            if problem:
+                raise ApiError(400, "weak_password", problem)
+            uid = row["user_id"]
+            conn.execute("UPDATE users SET password_hash = %s, must_change_password = false WHERE id = %s",
+                         (security.hash_password(new), uid))
+            conn.execute("UPDATE password_resets SET used_at = now() WHERE token_hash = %s", (security.token_hash(token),))
+            conn.execute("DELETE FROM password_resets WHERE user_id = %s AND used_at IS NULL", (uid,))
+            # Every device is signed out and the lockout is cleared; this browser gets a fresh session.
+            conn.execute("DELETE FROM sessions WHERE user_id = %s", (uid,))
+            conn.execute("DELETE FROM login_attempts WHERE email_key = %s", (security.email_key(row["email"]),))
+            session_token = security.new_session_token()
+            conn.execute("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
+                         (security.token_hash(session_token), uid,
+                          datetime.now(timezone.utc) + timedelta(days=settings.session_days)))
+            conn.execute("UPDATE users SET last_login_at = now() WHERE id = %s", (uid,))
+            audit(conn, uid, "password.reset_by_email")
+        response = JSONResponse({"ok": True})
+        set_cookie(response, session_token)
         return response
 
     @app.get("/api/session")
