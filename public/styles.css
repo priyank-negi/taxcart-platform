@@ -365,7 +365,7 @@ table.data tr.sub-row:hover{background:transparent}
 .country-row:first-child,.user-row:first-child{border-top:none}
 .country-name,.user-email{font-weight:600;flex:1 1 180px;min-width:0;overflow-wrap:anywhere}
 .check{display:inline-flex;align-items:center;gap:7px;font-size:13px;color:var(--ink-soft);cursor:pointer}
-.check input{accent-color:var(--indigo);width:15px;height:15px}
+.check input[type=checkbox]{accent-color:var(--indigo);width:15px;height:15px}
 .link-btn{background:none;border:none;padding:0;font-size:12.5px;font-weight:700;color:var(--indigo)}
 .link-btn.danger{color:var(--rust)}
 .user-actions{display:flex;gap:14px;flex-wrap:wrap}
@@ -393,4 +393,4 @@ table.data tr.sub-row:hover{background:transparent}
 .hero-multi{display:flex;flex-wrap:wrap;gap:6px 26px;margin:6px 0 4px}
 .hero-multi-num{font-size:30px;font-weight:800;color:#fff;letter-spacing:-.5px}
 .small-select{padding:5px 8px;font-size:12.5px;width:auto}
-.rate-input{width:56px;text-align:right}
+.rate-input{width:60px;height:auto;text-align:right}
