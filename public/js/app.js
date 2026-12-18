@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27 } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -411,7 +411,14 @@ root.addEventListener('click', async (ev) => {
   } else if (a === 'add-country') {
     const code = document.getElementById(`add-country-${id}`).value;
     if (!code) return;
-    admin.drafts[id].countries.push({ country: code, split_by_region: code === 'US', filing_currency: defaultFilingCurrency(code) });
+    const list = admin.drafts[id].countries;
+    if (code === 'EU27') {
+      // IOSS and OSS returns are in EUR for every member state, including those outside the euro.
+      const have = new Set(list.map((c) => c.country));
+      EU27.filter((c) => !have.has(c)).forEach((c) => list.push({ country: c, split_by_region: false, filing_currency: 'EUR' }));
+    } else {
+      list.push({ country: code, split_by_region: code === 'US', filing_currency: defaultFilingCurrency(code) });
+    }
     admin.notice = null; paintMain();
   } else if (a === 'remove-country') {
     admin.drafts[id].countries.splice(Number(el.dataset.index), 1); admin.notice = null; paintMain();

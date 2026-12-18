@@ -37,6 +37,9 @@ const LOCAL = { US: 'USD', GB: 'GBP', CA: 'CAD', AU: 'AUD', NZ: 'NZD', CH: 'CHF'
 /** A sensible starting filing currency for a country. Staff can change it. Null means the store's currency. */
 export const defaultFilingCurrency = (country) => (EURO.includes(country) ? 'EUR' : LOCAL[country] ?? null);
 
+/** The 27 EU member states. IOSS and OSS returns are filed in EUR for all of them. */
+export const EU27 = ['AT', 'BE', 'BG', 'HR', 'CY', 'CZ', 'DK', 'EE', 'FI', 'FR', 'DE', 'GR', 'HU', 'IE', 'IT', 'LV', 'LT', 'LU', 'MT', 'NL', 'PL', 'PT', 'RO', 'SK', 'SI', 'ES', 'SE'];
+
 export const countryOptions = () => COUNTRY_CODES.map((code) => ({ code, name: countryName(code) })).sort((a, b) => a.name.localeCompare(b.name));
 
 /** "1234.5000" with currency "USD" becomes "USD 1,234.50". Unknown currency shows a plain number. */
@@ -313,7 +316,7 @@ export function clientCard(t, draft, options, notice) {
       <label class="check" title="Use when the client's prices include VAT but Shopify charges none. VAT is then worked out of the price on orders with no tax.">Prices include VAT <input class="filter-select small-select rate-input" type="text" inputmode="decimal" maxlength="6" placeholder="no" data-action="set-included" data-tenant="${id}" data-index="${i}" value="${esc(c.vat_included_rate ? String(Number(c.vat_included_rate)) : '')}" aria-label="VAT rate included in prices for ${esc(countryName(c.country))}, in percent"> %</label>
       <button class="link-btn" data-action="remove-country" data-tenant="${id}" data-index="${i}">Remove</button></div>`).join('');
   const taken = new Set(draft.countries.map((c) => c.country));
-  const select = `<select class="filter-select" id="add-country-${id}" aria-label="Country to add"><option value="">Choose a country…</option>${options.filter((o) => !taken.has(o.code)).map((o) => `<option value="${esc(o.code)}">${esc(o.name)}</option>`).join('')}</select>`;
+  const select = `<select class="filter-select" id="add-country-${id}" aria-label="Country to add"><option value="">Choose a country…</option>${EU27.some((c) => !taken.has(c)) ? '<option value="EU27">All 27 EU countries (IOSS / OSS, in EUR)</option>' : ''}${options.filter((o) => !taken.has(o.code)).map((o) => `<option value="${esc(o.code)}">${esc(o.name)}</option>`).join('')}</select>`;
   const users = t.users.map((u) => `<div class="user-row"><span class="user-email">${esc(u.email)}</span>${userStatus(u)}
       <span class="user-actions"><button class="link-btn" data-action="reset-user" data-user="${esc(u.id)}" data-email="${esc(u.email)}">Reset password</button>
       <button class="link-btn" data-action="toggle-user" data-user="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? 'Enable' : 'Disable'}</button>
