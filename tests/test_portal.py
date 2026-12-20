@@ -504,3 +504,40 @@ def test_mailer_without_a_key_sends_nothing():
     s = config.Settings(database_url="", engine_url="", engine_key="", origins=("http://localhost",), session_days=7,
                         cookie_secure=False, bootstrap_email="", bootstrap_password="")
     assert mailer.send(s, "a@b.c", "x", "y", "<p>y</p>") is False
+
+
+def test_team_staff_logins(portal):
+    staff = portal.staff()
+    me = staff.get("/api/admin/staff").json()
+    assert len(me["staff"]) == 1 and me["staff"][0]["id"] == me["me"]
+
+    r = staff.post("/api/admin/staff", json={"email": "Stef@Taxcart.test"}, headers=H)
+    assert r.status_code == 200, r.text
+    temp = r.json()["temporary_password"]
+    stef = next(u for u in r.json()["staff"] if u["email"] == "stef@taxcart.test")
+    assert stef["must_change_password"] and not stef["disabled"]
+    assert staff.post("/api/admin/staff", json={"email": "stef@taxcart.test"}, headers=H).status_code == 409
+
+    # A client login cannot be turned into staff.
+    tid = make_tenant(staff)
+    portal.client_login(staff, tid, "client@acme.test")
+    assert staff.post("/api/admin/staff", json={"email": "client@acme.test"}, headers=H).json()["error"]["code"] == "client_login"
+
+    # The new staff member can sign in and sees every client.
+    c = portal.client()
+    assert c.post("/api/auth/login", json={"email": "stef@taxcart.test", "password": temp}, headers=H).status_code == 200
+    c.post("/api/auth/change-password", json={"current_password": temp, "new_password": "stef-own-password-1"}, headers=H)
+    assert c.get("/api/admin/tenants").status_code == 200
+
+    # Disabling signs her out; you cannot disable or reset yourself here.
+    assert staff.put(f"/api/admin/staff/{stef['id']}", json={"disabled": True}, headers=H).status_code == 200
+    assert c.get("/api/session").status_code == 401
+    assert staff.put(f"/api/admin/staff/{me['me']}", json={"disabled": True}, headers=H).json()["error"]["code"] == "own_login"
+    assert staff.post(f"/api/admin/staff/{me['me']}/reset-password", headers=H).status_code == 400
+    r = staff.post(f"/api/admin/staff/{stef['id']}/reset-password", headers=H)
+    assert r.status_code == 200 and r.json()["temporary_password"]
+
+    # Clients cannot reach the team endpoints.
+    client = portal.client()
+    client.post("/api/auth/login", json={"email": "client@acme.test", "password": "wrong"}, headers=H)
+    assert portal.client().get("/api/admin/staff").status_code == 401

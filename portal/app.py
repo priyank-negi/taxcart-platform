@@ -497,6 +497,70 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             audit(conn, user["id"], "user.disabled" if disabled else "user.enabled", user=user_id)
             return {"ok": True, "email": row["email"], "disabled": disabled}
 
+    # ------------------------------------------------------------ staff: team
+    def staff_list(conn):
+        return [{"id": str(r["id"]), "email": r["email"], "disabled": r["disabled"],
+                 "must_change_password": r["must_change_password"],
+                 "last_login_at": r["last_login_at"].isoformat() if r["last_login_at"] else None}
+                for r in conn.execute("SELECT id, email, disabled, must_change_password, last_login_at "
+                                      "FROM users WHERE is_staff ORDER BY email").fetchall()]
+
+    @app.get("/api/admin/staff")
+    def admin_staff(user=Depends(staff_user)):
+        with connect() as conn:
+            return {"staff": staff_list(conn), "me": str(user["id"])}
+
+    @app.post("/api/admin/staff")
+    async def admin_add_staff(request: Request, user=Depends(staff_user)):
+        email = str((await body(request)).get("email", "")).strip().lower()
+        if not EMAIL_RE.match(email) or len(email) > 254:
+            raise ApiError(400, "bad_request", "Enter a valid email address.")
+        with connect() as conn:
+            existing = conn.execute("SELECT is_staff FROM users WHERE email = %s", (email,)).fetchone()
+            if existing and existing["is_staff"]:
+                raise ApiError(409, "exists", "This email already has a staff login.")
+            if existing:
+                # A client login stays a client login, so a staff login never inherits a client's history.
+                raise ApiError(409, "client_login", "This email is a client login. Use a different email for staff.")
+            temp = security.temp_password()
+            uid = conn.execute("INSERT INTO users (email, password_hash, is_staff, must_change_password) "
+                               "VALUES (%s, %s, true, true) RETURNING id", (email, security.hash_password(temp))).fetchone()["id"]
+            audit(conn, user["id"], "staff.added", user=str(uid))
+            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email, "temporary_password": temp}
+
+    def other_staff(conn, me, staff_id):
+        if staff_id == str(me):
+            raise ApiError(400, "own_login", "You cannot change your own staff login here. Use Change password.")
+        row = conn.execute("SELECT email FROM users WHERE id = %s AND is_staff", (staff_id,)).fetchone()
+        if not row:
+            raise ApiError(404, "not_found", "We could not find that staff login.")
+        return row["email"]
+
+    @app.put("/api/admin/staff/{staff_id}")
+    async def admin_update_staff(staff_id: str, request: Request, user=Depends(staff_user)):
+        staff_id = valid_uuid(staff_id)
+        disabled = bool((await body(request)).get("disabled"))
+        with connect() as conn:
+            other_staff(conn, user["id"], staff_id)
+            conn.execute("UPDATE users SET disabled = %s WHERE id = %s", (disabled, staff_id))
+            if disabled:
+                conn.execute("DELETE FROM sessions WHERE user_id = %s", (staff_id,))
+            audit(conn, user["id"], "staff.disabled" if disabled else "staff.enabled", user=staff_id)
+            return {"staff": staff_list(conn), "me": str(user["id"])}
+
+    @app.post("/api/admin/staff/{staff_id}/reset-password")
+    def admin_reset_staff(staff_id: str, user=Depends(staff_user)):
+        staff_id = valid_uuid(staff_id)
+        temp = security.temp_password()
+        with connect() as conn:
+            email = other_staff(conn, user["id"], staff_id)
+            conn.execute("UPDATE users SET password_hash = %s, must_change_password = true WHERE id = %s",
+                         (security.hash_password(temp), staff_id))
+            conn.execute("DELETE FROM sessions WHERE user_id = %s", (staff_id,))
+            conn.execute("DELETE FROM login_attempts WHERE email_key = %s", (security.email_key(email),))
+            audit(conn, user["id"], "staff.password_reset", user=staff_id)
+            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email, "temporary_password": temp}
+
     @app.get("/api/{rest:path}")
     def api_not_found(rest: str):
         raise ApiError(404, "not_found", "Not found.")

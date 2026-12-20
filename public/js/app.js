@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27 } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -19,6 +19,8 @@ const state = {
   period: { key: 'last_month', ...periodRange('last_month') },
   report: { status: 'idle', data: null, error: '' },
   admin: { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' },
+  team: { status: 'idle', staff: [], me: null, notice: null, error: '' },
+  preview: false, // staff seeing the report as the client's logins see it
 };
 let token = 0; // guards against an older response overwriting a newer screen
 const OPTIONS = countryOptions();
@@ -34,6 +36,7 @@ const api = createApi({
 function setScreen(screen) { state.screen = screen; render(); }
 const brand = (dark = false) => `<div class="brand"><div class="brand-mark${dark ? ' dark' : ''}">${ICONS.mark}</div><span class="brand-name">Taxcart</span></div>`;
 const isStaff = () => !!state.session?.user.is_staff;
+const staffTools = () => isStaff() && !state.preview;
 const currentTenant = () => state.session?.tenants.find((t) => t.id === state.tenantId) ?? null;
 
 /* ---------------------------------------------------------------- sign-in */
@@ -124,9 +127,10 @@ function renderShell() {
   const nav = (key, label, icon) => `<button class="nav-item ${state.view === key ? 'active' : ''}" data-action="nav" data-view="${key}">${icon}<span>${label}</span></button>`;
   return `<div class="shell">
     <aside class="sidebar">${brand()}${picker}
-      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${isStaff() ? nav('clients', 'Clients', ICONS.clients) : ''}</nav>
+      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${staffTools() ? nav('clients', 'Clients', ICONS.clients) + nav('team', 'Team', ICONS.shield) : ''}</nav>
       <div class="sidebar-footer">
-        <div class="viewer-company">${esc(isStaff() ? 'Taxcart staff' : tenant?.name ?? '')}</div><div class="viewer-label">${esc(s.user.email)}</div>
+        <div class="viewer-company">${esc(staffTools() ? 'Taxcart staff' : tenant?.name ?? '')}</div><div class="viewer-label">${esc(state.preview ? 'Client view (preview)' : s.user.email)}</div>
+        ${isStaff() && tenant ? `<button class="switch-btn ${state.preview ? 'on' : ''}" data-action="toggle-preview">${ICONS.globe}<span>${state.preview ? 'Back to staff view' : 'View as client'}</span></button>` : ''}
         <button class="switch-btn ${state.view === 'account' ? 'on' : ''}" data-action="nav" data-view="account">${ICONS.key}<span>Change password</span></button>
         <button class="switch-btn" data-action="logout">${ICONS.logout}<span>Sign out</span></button>
       </div>
@@ -152,6 +156,7 @@ function periodControls() {
 function renderMain() {
   if (state.view === 'account') return head('Change password', 'Changing it signs you out on your other devices.') + passwordForm(false);
   if (state.view === 'clients') return renderClients();
+  if (state.view === 'team') return renderTeam();
   const tenant = currentTenant();
   if (!tenant) {
     return head('Sales &amp; tax', '') + emptyState(isStaff() ? 'No clients yet. Add your first client under Clients.' : 'No company is linked to this login yet. Please contact your Taxcart representative.');
@@ -160,7 +165,26 @@ function renderMain() {
   const top = head('Sales &amp; tax', `${tenant.name}: sales and the tax collected on them, by country.`, periodControls());
   if (r.status === 'error') return top + errorState(r.error);
   if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading… the first report of the day can take up to a minute.</div>`;
-  return top + salesTaxReport(r.data);
+  const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this report the way ${esc(tenant.name)}'s logins see it. Staff-only checks are hidden. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
+  return top + banner + salesTaxReport(r.data, { staff: staffTools() });
+}
+
+function renderTeam() {
+  const t = state.team;
+  const top = head('Team', 'Taxcart staff logins. Staff see every client and can change client settings.');
+  const n = t.notice;
+  const msg = n?.text ? `<div class="${n.error ? 'form-error' : 'form-info'} spaced" role="status">${esc(n.text)}</div>` : '';
+  const temp = n?.password ? tempPasswordNotice(n) : '';
+  const add = `<form class="card add-client" id="add-staff" novalidate><label class="field-label" for="new-staff">Add a staff login</label>
+    <div class="inline-form"><input class="text-input" id="new-staff" name="email" type="email" placeholder="name@taxcart.com.au" autocomplete="off"><button class="btn-inline" type="submit">Add staff</button></div>
+    <div class="muted spaced">They can sign in with the temporary password shown once, or set their own with "Forgot your password?" on the sign-in page.</div>${msg}${temp}</form>`;
+  if (t.status === 'error') return top + errorState(t.error);
+  if (t.status !== 'ready') return `${top}<div class="loading" role="status">Loading…</div>`;
+  const status = (u) => u.disabled ? '<span class="status-chip ended">Disabled</span>' : u.must_change_password ? '<span class="status-chip approaching">Awaiting first sign-in</span>' : '<span class="status-chip registered">Active</span>';
+  const rows = t.staff.map((u) => `<div class="user-row"><span class="user-email">${esc(u.email)}${u.id === t.me ? ' <span class="muted">(you)</span>' : ''}</span>${status(u)}
+    <span class="user-actions">${u.id === t.me ? '' : `<button class="link-btn" data-action="reset-staff" data-user="${esc(u.id)}">Reset password</button>
+    <button class="link-btn" data-action="toggle-staff" data-user="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? 'Enable' : 'Disable'}</button>`}</span></div>`).join('');
+  return top + add + `<section class="card list-card"><div class="client-body"><div class="field-label">Staff logins</div><div class="user-list">${rows}</div></div></section>`;
 }
 
 function renderClients() {
@@ -224,7 +248,28 @@ async function loadClients() {
   paintMain();
 }
 
-const load = () => (state.view === 'clients' ? loadClients() : state.view === 'sales' ? loadReport() : undefined);
+async function loadTeam() {
+  const my = ++token;
+  state.team = { ...state.team, status: 'loading', error: '' };
+  paintMain();
+  try {
+    const r = await api.admin.staff();
+    if (my !== token) return;
+    state.team = { ...state.team, status: 'ready', staff: r.staff, me: r.me, error: '' };
+  } catch (e) {
+    if (my !== token || state.screen !== 'app') return;
+    state.team = { ...state.team, status: 'error', error: e.message };
+  }
+  paintMain();
+}
+function teamResult(r, text = '') {
+  state.team = { ...state.team, status: 'ready', staff: r.staff, me: r.me,
+    notice: r.temporary_password ? { text, email: r.email, password: r.temporary_password } : { text } };
+  paintMain();
+}
+const teamError = (e) => { state.team.notice = { text: e.message, error: true }; paintMain(); };
+
+const load = () => (state.view === 'clients' ? loadClients() : state.view === 'team' ? loadTeam() : state.view === 'sales' ? loadReport() : undefined);
 
 /** Copy what is typed in a client card into its draft, so a repaint does not lose it. */
 function syncDraft(tenantId) {
@@ -250,7 +295,7 @@ async function refreshSession() {
 function chooseDefaults() {
   const s = state.session;
   state.tenantId = (s.tenants.find((t) => t.id === state.tenantId) ?? s.tenants[0])?.id ?? null;
-  if (state.view === 'clients' && !isStaff()) state.view = 'sales';
+  if ((state.view === 'clients' || state.view === 'team') && !isStaff()) state.view = 'sales';
 }
 
 async function boot() {
@@ -360,6 +405,10 @@ root.addEventListener('submit', async (ev) => {
       putTenant(tenant); notify(tenant.id, 'Client added. Connect their store, choose their countries, then add a login.');
       refreshSession();
     } catch (e) { notify(null, e.message, { error: true }); }
+  } else if (form.id === 'add-staff') {
+    const email = form.elements.email.value.trim();
+    if (!email) { state.team.notice = { text: 'Enter an email address.', error: true }; return paintMain(); }
+    try { teamResult(await api.admin.addStaff(email)); } catch (e) { teamError(e); }
   } else if (form.dataset.form === 'add-user') {
     const id = form.dataset.tenant, email = form.elements.email.value.trim();
     if (!email) return notify(id, 'Enter an email address.', { error: true });
@@ -399,7 +448,13 @@ root.addEventListener('click', async (ev) => {
   else if (a === 'forgot') { state.forgot = freshForgot(document.getElementById('email')?.value.trim() ?? state.login.email); setScreen('forgot'); }
   else if (a === 'back-to-login') { state.login = freshLogin(); state.login.email = state.forgot.email; setScreen('login'); }
   else if (a === 'retry') load();
-  else if (a === 'nav') { state.view = el.dataset.view; state.password = freshPassword(); admin.notice = null; render(); load(); }
+  else if (a === 'nav') { state.view = el.dataset.view; state.password = freshPassword(); admin.notice = null; state.team.notice = null; render(); load(); }
+  else if (a === 'toggle-preview') { state.preview = !state.preview; state.view = 'sales'; render(); if (state.report.status !== 'ready') loadReport(); }
+  else if (a === 'reset-staff') { try { teamResult(await api.admin.resetStaff(el.dataset.user)); } catch (e) { teamError(e); } }
+  else if (a === 'toggle-staff') {
+    const disable = el.dataset.disabled !== '1';
+    try { teamResult(await api.admin.setStaffDisabled(el.dataset.user, disable), disable ? 'Staff login disabled and signed out.' : 'Staff login enabled.'); } catch (e) { teamError(e); }
+  }
   else if (a === 'apply-period') {
     const from = document.getElementById('from').value, to = document.getElementById('to').value;
     if (!from || !to || to < from) { state.report = { status: 'error', data: null, error: 'Choose a start date and an end date that is not before it.' }; return paintMain(); }
@@ -407,7 +462,8 @@ root.addEventListener('click', async (ev) => {
   } else if (a === 'logout') {
     try { await api.logout(); } catch { /* either way, show the sign-in screen */ }
     state.session = null; token++; state.login = freshLogin(); state.report = { status: 'idle', data: null, error: '' };
-    state.admin = { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' }; setScreen('login');
+    state.admin = { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' };
+    state.team = { status: 'idle', staff: [], me: null, notice: null, error: '' }; state.preview = false; setScreen('login');
   } else if (a === 'add-country') {
     const code = document.getElementById(`add-country-${id}`).value;
     if (!code) return;

@@ -200,7 +200,55 @@ function reviewCard(review) {
     ${outside}</section>`;
 }
 
-export function salesTaxReport(report) {
+/* ---------------------------------------------------------------- EU (IOSS / OSS) in one place */
+const EU_SET = new Set(EU27);
+const isEuEur = (c) => EU_SET.has(c.country) && c.filing_currency === 'EUR' && c.filing_total;
+const cents = (v) => Math.round(Number(v || 0) * 100);
+const fromCents = (n) => (n / 100).toFixed(2);
+
+/** One card listing every EU member state in EUR, with the VAT rates for each and an EU total. */
+function euSummaryCard(list) {
+  const total = { orders: 0, net_sales: 0, tax_charged: 0, refunded_tax: 0, net_tax: 0 };
+  let incomplete = false;
+  const quiet = [];
+  const rows = [];
+  for (const c of list) {
+    const ft = c.filing_total;
+    if (!ft.orders) { quiet.push(countryName(c.country)); continue; }
+    if (!ft.complete) incomplete = true;
+    total.orders += ft.orders;
+    for (const k of ['net_sales', 'tax_charged', 'refunded_tax', 'net_tax']) total[k] += cents(ft[k]);
+    const inEur = c.parts.find((p) => p.in_filing_currency);
+    rows.push(`<tr>
+      ${td('Member state', `<strong>${esc(countryName(c.country))}</strong> <span class="muted">${esc(c.country)}</span>${ft.complete ? '' : ' <span class="status-chip approaching">Not all converted</span>'}`)}
+      ${td('Orders', esc(ft.orders), 'right num')}
+      ${td('Net sales', esc(formatMoney(ft.net_sales, 'EUR')), 'right num')}
+      ${td('Tax collected', esc(formatMoney(ft.tax_charged, 'EUR')), 'right num')}
+      ${td('Tax refunded', esc(formatMoney(ft.refunded_tax, 'EUR')), 'right num')}
+      ${td('Net tax', `<strong>${esc(formatMoney(ft.net_tax, 'EUR'))}</strong>`, 'right num')}</tr>${componentRows(inEur?.components ?? [], 'EUR')}`);
+  }
+  const t = (k) => formatMoney(fromCents(total[k]), 'EUR');
+  const totalRow = rows.length ? `<tr class="total-row">
+      ${td('Member state', '<strong>EU total</strong>')}
+      ${td('Orders', `<strong>${esc(total.orders)}</strong>`, 'right num')}
+      ${td('Net sales', `<strong>${esc(t('net_sales'))}</strong>`, 'right num')}
+      ${td('Tax collected', `<strong>${esc(t('tax_charged'))}</strong>`, 'right num')}
+      ${td('Tax refunded', `<strong>${esc(t('refunded_tax'))}</strong>`, 'right num')}
+      ${td('Net tax', `<strong>${esc(t('net_tax'))}</strong>`, 'right num')}</tr>` : '';
+  const table = rows.length
+    ? `<div class="table-card"><table class="data"><thead><tr><th>Member state</th><th class="right">Orders</th><th class="right">Net sales</th><th class="right">Tax collected</th><th class="right">Tax refunded</th><th class="right">Net tax</th></tr></thead><tbody>${rows.join('')}${totalRow}</tbody></table></div>`
+    : '<div class="card-body-note">No EU sales in this period.</div>';
+  const notes = [
+    incomplete ? '<div class="currency-note"><span class="status-chip approaching">Incomplete</span> Some orders were charged in another currency and could not be converted to EUR yet, so they are not in these totals. See the member state below.</div>' : '',
+    quiet.length && rows.length ? `<div class="card-foot">No sales in: ${esc(quiet.join(', '))}.</div>` : '',
+    '<div class="card-foot muted">IOSS covers parcels worth up to EUR 150. Sales above that are included here, so check them before filing an IOSS return.</div>',
+  ].join('');
+  const right = `<div class="card-head-right"><button class="btn-inline" data-action="download-csv" data-country="EU" aria-label="Download the EU summary as CSV">Download CSV</button>
+    <div class="card-total"><div class="card-total-num num">${esc(t('net_tax'))}</div><div class="card-sub">Net tax, all EU${incomplete ? ' · incomplete' : ''}</div></div></div>`;
+  return `<section class="card list-card eu-card" data-country="EU">${cardHead(ICONS.globe, 'EU (IOSS / OSS)', `${list.length} member states · Filed in EUR`, right)}${table}${notes}</section>`;
+}
+
+export function salesTaxReport(report, { staff = true } = {}) {
   if (report.status === 'not_set_up') {
     const what = report.missing.includes('data_source') ? 'Your sales data is not connected yet.' : 'Your countries have not been chosen yet.';
     return emptyState(`${what} Your Taxcart representative is finishing the setup.`);
@@ -231,9 +279,18 @@ export function salesTaxReport(report) {
     ? '<div class="sync-note stale">Some orders were charged in a currency other than the country\'s filing currency and could not be converted yet. They are shown separately as charged and marked "Not converted".</div>' : '')
     + (others.some((p) => p.converted && !p.converted.unavailable)
       ? '<div class="sync-note">Orders charged in another currency have been converted to the filing currency: at HMRC\'s monthly rate for UK returns, and at the ECB reference rate for the last day of the period otherwise. The rate used is shown on each country.</div>' : '');
-  const cards = report.countries.map(countryCard).join('');
+  // With two or more EU member states filed in EUR, they are shown together in one EU card, and
+  // the detail card of each member state with sales follows it, folded away.
+  const eu = report.countries.filter(isEuEur);
+  let cards;
+  if (eu.length >= 2) {
+    const euCodes = new Set(eu.map((c) => c.country));
+    const withSales = eu.filter((c) => c.parts.some((p) => p.orders));
+    cards = report.countries.filter((c) => !euCodes.has(c.country)).map(countryCard).join('') + euSummaryCard(eu)
+      + (withSales.length ? `<details class="eu-details"><summary>Details by EU member state (${withSales.length})</summary>${withSales.map(countryCard).join('')}</details>` : '');
+  } else cards = report.countries.map(countryCard).join('');
   const note = `<p class="foot-note">Periods use UTC dates. Sales are counted on the order date and refunds on the refund date. Amounts in a filing currency other than the store's are what the customer was charged, as recorded by Shopify. Taxable sales are worked back from the tax collected, so they can differ from net sales by a few cents.</p>`;
-  return hero + marketplace + unconverted + cards + (report.review ? reviewCard(report.review) : '') + note;
+  return hero + marketplace + unconverted + cards + (report.review && staff ? reviewCard(report.review) : '') + note;
 }
 
 /* ---------------------------------------------------------------- download */
@@ -258,8 +315,14 @@ export function salesTaxCsv(report, country = null) {
   const { date_from: from, date_to: to } = report.period;
   const rows = [CSV_COLUMNS];
   const rateText = (conv) => conv.rates.map(describeRate).join('; ');
+  const wanted = (c) => !country || (country === 'EU' ? EU_SET.has(c.country) : c.country === country);
+  const euTotal = { orders: 0, net_sales: 0, tax_charged: 0, refunded_tax: 0, net_tax: 0, complete: true };
   for (const c of report.countries) {
-    if (country && c.country !== country) continue;
+    if (!wanted(c)) continue;
+    if (country === 'EU' && c.filing_total && c.filing_currency === 'EUR') {
+      euTotal.orders += c.filing_total.orders; if (!c.filing_total.complete) euTotal.complete = false;
+      for (const k of ['net_sales', 'tax_charged', 'refunded_tax', 'net_tax']) euTotal[k] += cents(c.filing_total[k]);
+    }
     const line = (region, type, x, tail) => rows.push([countryName(c.country), c.country, region, type, '', '', x.orders ?? '', amount(x.net_sales), '', amount(x.tax_charged), amount(x.refunded_tax), amount(x.net_tax), amount(x.marketplace_tax), ...tail]);
     for (const part of c.parts) {
       const conv = part.converted;
@@ -286,6 +349,9 @@ export function salesTaxCsv(report, country = null) {
       line('', ft.complete ? 'Filing total' : 'Filing total (incomplete)', ft,
         [ft.currency, c.filing_currency, ft.complete ? 'Yes, including converted orders' : 'Excludes orders that could not be converted', from, to, '']);
     }
+  }
+  if (country === 'EU') {
+    rows.push(['EU', 'EU', '', euTotal.complete ? 'EU total' : 'EU total (incomplete)', '', '', euTotal.orders, fromCents(euTotal.net_sales), '', fromCents(euTotal.tax_charged), fromCents(euTotal.refunded_tax), fromCents(euTotal.net_tax), '', 'EUR', 'EUR', euTotal.complete ? 'Yes, including converted orders' : 'Excludes orders that could not be converted', from, to, '']);
   }
   return rows.map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
 }

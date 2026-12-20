@@ -394,3 +394,10 @@ table.data tr.sub-row:hover{background:transparent}
 .hero-multi-num{font-size:30px;font-weight:800;color:#fff;letter-spacing:-.5px}
 .small-select{padding:5px 8px;font-size:12.5px;width:auto}
 .rate-input{width:60px;height:auto;text-align:right}
+
+/* EU (IOSS / OSS) summary, team page and client preview */
+.data .total-row td{border-top:2px solid var(--line, #e5e7eb);background:rgba(67,56,202,.04)}
+.eu-details{margin:0 0 16px}
+.eu-details>summary{cursor:pointer;font-weight:600;padding:10px 4px;color:var(--indigo, #4338ca)}
+.eu-details>summary:hover{text-decoration:underline}
+.preview-note{display:flex;align-items:center;justify-content:space-between;gap:12px}
