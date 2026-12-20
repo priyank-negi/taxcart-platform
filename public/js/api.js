@@ -60,6 +60,7 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
     resetPassword: (token, new_password) => send('POST', '/api/auth/reset', { token, new_password }, { session: false }),
     session: () => call('/api/session'),
     salesTax: ({ tenant, from, to }) => call(`/api/reports/sales-tax?${qs({ tenant, date_from: from, date_to: to })}`),
+    returns: (tenant) => call(`/api/returns?${qs({ tenant })}`),
     admin: {
       tenants: () => call('/api/admin/tenants'),
       createTenant: (name) => send('POST', '/api/admin/tenants', { name }),
@@ -72,6 +73,8 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
       addStaff: (email) => send('POST', '/api/admin/staff', { email }),
       setStaffDisabled: (staffId, disabled) => send('PUT', `/api/admin/staff/${enc(staffId)}`, { disabled }),
       resetStaff: (staffId) => send('POST', `/api/admin/staff/${enc(staffId)}/reset-password`),
+      uploadReturn: (id, payload) => send('POST', `/api/admin/tenants/${enc(id)}/returns`, payload),
+      deleteReturn: (returnId) => send('DELETE', `/api/admin/returns/${enc(returnId)}`),
     },
   };
 }

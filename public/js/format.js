@@ -170,11 +170,21 @@ function singlePart(c, part) {
   return table + foot;
 }
 
+/* ---------------------------------------------------------------- filing frequency */
+export const FREQUENCIES = [['monthly', 'Monthly'], ['two_monthly', 'Every two months'], ['quarterly', 'Quarterly'], ['six_monthly', 'Every six months'], ['annual', 'Yearly']];
+export const frequencyLabel = (f) => FREQUENCIES.find(([k]) => k === f)?.[1] ?? '';
+/** One frequency for a group of countries, '' if none is set, or 'Varies' when they differ. */
+function groupFrequency(list) {
+  const set = new Set(list.map((c) => c.filing_frequency).filter(Boolean));
+  return set.size === 1 ? frequencyLabel([...set][0]) : set.size > 1 ? 'Varies' : '';
+}
+const withFrequency = (text, label) => (label ? `${text} · ${label === 'Varies' ? 'Return frequency varies' : `${label} returns`}` : text);
+
 function countryCard(c) {
   const [main, ...others] = c.parts;
   const body = (part) => workedOutNote(part) + (c.split_by_region ? splitPart(c, part) : singlePart(c, part));
   const extra = others.map((p) => otherCurrencyNote(c, p) + body(p)).join('');
-  const sub = `${c.split_by_region ? 'By state or region' : 'By tax type and rate'} · Filed in ${c.filing_currency ?? 'store currency'}`;
+  const sub = withFrequency(`${c.split_by_region ? 'By state or region' : 'By tax type and rate'} · Filed in ${c.filing_currency ?? 'store currency'}`, frequencyLabel(c.filing_frequency));
   const ft = c.filing_total;
   const leftOver = others.filter((p) => !p.converted || p.converted.unavailable);
   const headline = ft ? formatMoney(ft.net_tax, ft.currency) : formatMoney(main.net_tax, main.currency);
@@ -245,7 +255,7 @@ function euSummaryCard(list) {
   ].join('');
   const right = `<div class="card-head-right"><button class="btn-inline" data-action="download-csv" data-country="EU" aria-label="Download the EU summary as CSV">Download CSV</button>
     <div class="card-total"><div class="card-total-num num">${esc(t('net_tax'))}</div><div class="card-sub">Net tax, all EU${incomplete ? ' · incomplete' : ''}</div></div></div>`;
-  return `<section class="card list-card eu-card" data-country="EU">${cardHead(ICONS.globe, 'EU (IOSS / OSS)', `${list.length} member states · Filed in EUR`, right)}${table}${notes}</section>`;
+  return `<section class="card list-card eu-card" data-country="EU">${cardHead(ICONS.globe, 'EU (IOSS / OSS)', withFrequency(`${list.length} member states · Filed in EUR`, groupFrequency(list)), right)}${table}${notes}</section>`;
 }
 
 export function salesTaxReport(report, { staff = true } = {}) {
@@ -379,6 +389,8 @@ export function clientCard(t, draft, options, notice) {
       <label class="check"><input type="checkbox" data-action="toggle-split" data-tenant="${id}" data-index="${i}" ${c.split_by_region ? 'checked' : ''}> By state or region</label>
       <label class="check">Filed in <select class="filter-select small-select" data-action="set-currency" data-tenant="${id}" data-index="${i}" aria-label="Filing currency for ${esc(countryName(c.country))}">
         <option value="" ${c.filing_currency ? '' : 'selected'}>Store currency</option>${currencyOptions().map((code) => `<option value="${esc(code)}" ${c.filing_currency === code ? 'selected' : ''}>${esc(code)}</option>`).join('')}</select></label>
+      <label class="check">Returns <select class="filter-select small-select" data-action="set-frequency" data-tenant="${id}" data-index="${i}" aria-label="How often the return for ${esc(countryName(c.country))} is filed">
+        <option value="" ${c.filing_frequency ? '' : 'selected'}>Not set</option>${FREQUENCIES.map(([k, label]) => `<option value="${k}" ${c.filing_frequency === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
       <label class="check" title="Use when the client's prices include VAT but Shopify charges none. VAT is then worked out of the price on orders with no tax.">Prices include VAT <input class="filter-select small-select rate-input" type="text" inputmode="decimal" maxlength="6" placeholder="no" data-action="set-included" data-tenant="${id}" data-index="${i}" value="${esc(c.vat_included_rate ? String(Number(c.vat_included_rate)) : '')}" aria-label="VAT rate included in prices for ${esc(countryName(c.country))}, in percent"> %</label>
       <button class="link-btn" data-action="remove-country" data-tenant="${id}" data-index="${i}">Remove</button></div>`).join('');
   const taken = new Set(draft.countries.map((c) => c.country));
@@ -404,4 +416,82 @@ export function clientCard(t, draft, options, notice) {
       <div class="user-list">${users || '<div class="muted">No one can sign in for this client yet.</div>'}</div>
       <form class="inline-form" data-form="add-user" data-tenant="${id}" novalidate><input class="text-input" name="email" type="email" placeholder="person@company.com" aria-label="Email for a new login" autocomplete="off"><button class="btn-inline" type="submit">Add login</button></form>
     </div></section>`;
+}
+
+/* ---------------------------------------------------------------- filed returns */
+const EU_CODES = new Set(EU27);
+export const returnCountryName = (code) => (code === 'EU' ? 'EU (IOSS / OSS)' : countryName(code));
+
+/** "June 2026" for a whole calendar month, otherwise "1 Jul 2026 to 30 Sep 2026". */
+export function periodText(from, to) {
+  const [fy, fm, fd] = from.split('-').map(Number), [ty, tm, td2] = to.split('-').map(Number);
+  const lastDay = new Date(Date.UTC(ty, tm, 0)).getUTCDate();
+  const FULL = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  if (fy === ty && fm === tm && fd === 1 && td2 === lastDay) return `${FULL[fm - 1]} ${fy}`;
+  return `${formatDate(from)} to ${formatDate(to)}`;
+}
+
+/** The countries a return can be filed for: each configured country, with EU member states as one EU entry. */
+export function returnCountries(schedule) {
+  const eu = schedule.filter((c) => EU_CODES.has(c.country));
+  const rest = schedule.filter((c) => !EU_CODES.has(c.country) || eu.length < 2);
+  const out = rest.map((c) => ({ code: c.country, name: countryName(c.country), currency: c.filing_currency, frequency: frequencyLabel(c.filing_frequency) }));
+  if (eu.length >= 2) out.push({ code: 'EU', name: returnCountryName('EU'), currency: 'EUR', frequency: groupFrequency(eu) });
+  return out;
+}
+
+/** Guess the country and period from a return's file name, for staff to check before uploading. */
+export function guessFromFileName(name) {
+  const n = name.replace(/[_.]/g, ' ');
+  const pad = (v) => String(v).padStart(2, '0');
+  const monthEnd = (y, m) => `${y}-${pad(m)}-${pad(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
+  let m = /IOSS\D*(20\d\d)\D{1,3}(\d{1,2})\b/i.exec(n);
+  if (m && +m[2] >= 1 && +m[2] <= 12) return { country: 'EU', from: `${m[1]}-${pad(m[2])}-01`, to: monthEnd(+m[1], +m[2]) };
+  m = /(20\d\d)\s*Q([1-4])/i.exec(n);
+  if (m) {
+    const q = +m[2], y = +m[1];
+    const country = /\bNZ\b|New Zealand/i.test(n) ? 'NZ' : /\bUK\b|\bGB\b|United Kingdom/i.test(n) ? 'GB' : /\bOSS\b/i.test(n) ? 'EU' : '';
+    return { country, from: `${y}-${pad(q * 3 - 2)}-01`, to: monthEnd(y, q * 3) };
+  }
+  return {};
+}
+
+const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+export function returnsPage(data, { staff = false, notice = null, busy = false } = {}) {
+  const countries = returnCountries(data.schedule);
+  const lastFiled = (code) => data.returns.find((r) => r.country === code);
+  const schedule = countries.length
+    ? `<div class="table-card"><table class="data"><thead><tr><th>Country</th><th>How often</th><th>Filed in</th><th>Latest return here</th></tr></thead><tbody>${countries.map((c) => {
+      const last = lastFiled(c.code);
+      return `<tr>${td('Country', `<strong>${esc(c.name)}</strong>`)}${td('How often', c.frequency ? esc(c.frequency) : '<span class="muted">Not set yet</span>')}${td('Filed in', esc(c.currency ?? 'Store currency'))}${td('Latest return here', last ? esc(periodText(last.period_from, last.period_to)) : '<span class="muted">None yet</span>')}</tr>`;
+    }).join('')}</tbody></table></div>`
+    : '<div class="card-body-note">No countries have been set up yet.</div>';
+  const scheduleCard = `<section class="card list-card">${cardHead(ICONS.flag, 'Filing schedule', 'How often we file each return for you')}${schedule}</section>`;
+
+  const rows = data.returns.map((r) => `<tr>
+    ${td('Return', `<strong>${esc(returnCountryName(r.country))}</strong>`)}
+    ${td('Period', esc(periodText(r.period_from, r.period_to)))}
+    ${td('File', `${esc(r.filename)} <span class="muted">${esc(fileSize(r.size))}</span>`)}
+    ${td('', `<a class="btn-inline" href="/api/returns/${esc(r.id)}/download" download>Download</a>${staff ? ` <button class="link-btn danger" data-action="delete-return" data-return="${esc(r.id)}">Delete</button>` : ''}`, 'right')}</tr>`).join('');
+  const list = rows
+    ? `<div class="table-card"><table class="data"><thead><tr><th>Return</th><th>Period</th><th>File</th><th class="right"></th></tr></thead><tbody>${rows}</tbody></table></div>`
+    : `<div class="card-body-note">${staff ? 'No returns uploaded for this client yet.' : 'Your filed returns will appear here once they are lodged.'}</div>`;
+  const listCard = `<section class="card list-card">${cardHead(ICONS.sales, 'Filed returns', 'Copies of each return as lodged, newest first')}${list}</section>`;
+
+  let upload = '';
+  if (staff) {
+    const msg = notice?.text ? `<div class="${notice.error ? 'form-error' : 'form-info'} spaced" role="status">${esc(notice.text)}</div>` : '';
+    upload = `<form class="card add-client" id="upload-return" novalidate>
+      <div class="field-label">Upload a filed return</div>
+      <div class="inline-form wrap">
+        <input class="text-input" type="file" id="return-file" name="file" accept=".pdf,.xlsx,.csv" aria-label="Return file">
+        <select class="filter-select" id="return-country" name="country" aria-label="Country"><option value="">Country…</option>${countries.map((c) => `<option value="${esc(c.code)}">${esc(c.name)}</option>`).join('')}</select>
+        <label class="check">From <input class="filter-select" type="date" id="return-from" name="from"></label>
+        <label class="check">To <input class="filter-select" type="date" id="return-to" name="to"></label>
+        <button class="btn-inline" type="submit" ${busy ? 'disabled' : ''}>${busy ? 'Uploading…' : 'Upload'}</button>
+      </div>
+      <div class="muted spaced">PDF, Excel or CSV, up to 10 MB. Country and period are filled in from the file name where possible, so check them before uploading. The client can download it straight away.</div>${msg}</form>`;
+  }
+  return scheduleCard + upload + listCard;
 }

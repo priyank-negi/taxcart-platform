@@ -70,6 +70,21 @@ SCHEMA = [
       ip TEXT,
       at TIMESTAMPTZ NOT NULL DEFAULT now())""",
     "CREATE INDEX IF NOT EXISTS reset_requests_at ON reset_requests (at)",
+    # Filed returns staff upload for a client to download. country is a two-letter code, or EU for IOSS / OSS.
+    """CREATE TABLE IF NOT EXISTS tenant_returns (
+      id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+      tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      country TEXT NOT NULL,
+      period_from DATE NOT NULL,
+      period_to DATE NOT NULL,
+      label TEXT NOT NULL,
+      filename TEXT NOT NULL,
+      content_type TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      data BYTEA NOT NULL,
+      uploaded_by UUID,
+      uploaded_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+    "CREATE INDEX IF NOT EXISTS tenant_returns_tenant ON tenant_returns (tenant_id, period_to)",
 ]
 
 
@@ -79,6 +94,8 @@ ADDED_COLUMNS = [
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_currency CHAR(3)",
     # Percent VAT included in prices when Shopify charges none (e.g. 21.00); NULL = use what Shopify charged.
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS vat_included_rate NUMERIC(5,2)",
+    # How often the country's return is filed: monthly, two_monthly, quarterly, six_monthly, annual. NULL = not set.
+    "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_frequency TEXT",
 ]
 
 

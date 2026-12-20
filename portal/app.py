@@ -1,4 +1,5 @@
 """Taxcart client portal: sign-in, client setup for staff, and the sales and tax report."""
+import base64
 import hashlib
 import json
 import logging
@@ -6,10 +7,11 @@ import re
 from decimal import Decimal, InvalidOperation
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import UniqueViolation
 
@@ -22,6 +24,14 @@ SHOP_RE = re.compile(r"^[a-z0-9][a-z0-9-]*\.myshopify\.com$")
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 MAX_REPORT_DAYS = 400
+EU27 = ("AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", "HU", "IE", "IT", "LV",
+        "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE")
+FREQUENCIES = ("monthly", "two_monthly", "quarterly", "six_monthly", "annual")
+MAX_RETURN_BYTES = 10 * 1024 * 1024
+# File types a filed return may be uploaded as, recognised by their first bytes.
+RETURN_TYPES = {".pdf": ("application/pdf", b"%PDF-"),
+                ".xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK\x03\x04"),
+                ".csv": ("text/csv", None)}
 RESET_MINUTES = 30            # how long an emailed reset link works
 RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
 RESET_PER_IP_HOUR = 20        # reset requests one network can make per hour
@@ -335,7 +345,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'",
                                   (row["id"],)).fetchone()
             configured = conn.execute(
-                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate "
+                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency "
                 "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
         base = {"tenant": {"id": str(row["id"]), "name": row["name"]}}
         if not source or not configured:
@@ -352,6 +362,97 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             raise ApiError(e.status, "report_unavailable", str(e))
         return {**base, "status": "ready", **engine.shape(summary, configured, user["is_staff"])}
 
+    # ------------------------------------------------------------ filed returns
+    def return_rows(conn, tenant_id):
+        return conn.execute(
+            """SELECT id::text AS id, country, period_from, period_to, label, filename, content_type, size, uploaded_at
+               FROM tenant_returns WHERE tenant_id = %s ORDER BY period_to DESC, country, uploaded_at DESC""",
+            (tenant_id,)).fetchall()
+
+    @app.get("/api/returns")
+    def list_returns(tenant: str, user=Depends(current_user)):
+        with connect() as conn:
+            row = tenant_for(conn, user, tenant)
+            schedule = conn.execute(
+                "SELECT country, filing_currency, filing_frequency FROM tenant_countries "
+                "WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
+            return {"tenant": {"id": str(row["id"]), "name": row["name"]},
+                    "schedule": schedule, "returns": return_rows(conn, row["id"])}
+
+    @app.get("/api/returns/{return_id}/download")
+    def download_return(return_id: str, user=Depends(current_user)):
+        if not UUID_RE.fullmatch(return_id):
+            raise ApiError(404, "not_found", "We could not find that return.")
+        with connect() as conn:
+            row = conn.execute(
+                """SELECT r.filename, r.content_type, r.data, r.tenant_id FROM tenant_returns r
+                   WHERE r.id = %(r)s AND (%(staff)s OR EXISTS (
+                     SELECT 1 FROM tenant_members m WHERE m.tenant_id = r.tenant_id AND m.user_id = %(u)s))""",
+                {"r": return_id, "u": user["id"], "staff": user["is_staff"]}).fetchone()
+            if not row:
+                raise ApiError(404, "not_found", "We could not find that return.")
+            audit(conn, user["id"], "return.downloaded", tenant=str(row["tenant_id"]), return_id=return_id)
+        # Always a download, never shown inline. A plain name for old browsers, the real one encoded for the rest.
+        ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", row["filename"]) or "return"
+        disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(row['filename'])}"
+        return Response(bytes(row["data"]), media_type=row["content_type"], headers={"Content-Disposition": disposition})
+
+    @app.post("/api/admin/tenants/{tenant_id}/returns")
+    async def upload_return(tenant_id: str, request: Request, user=Depends(staff_user)):
+        tenant_id = valid_uuid(tenant_id)
+        data = await body(request)
+        country = str(data.get("country", "")).strip().upper()
+        if not re.fullmatch(r"[A-Z]{2}", country):
+            raise ApiError(400, "bad_request", "Choose the country the return is for.")
+        try:
+            period_from = date.fromisoformat(str(data.get("period_from", "")))
+            period_to = date.fromisoformat(str(data.get("period_to", "")))
+        except ValueError:
+            raise ApiError(400, "bad_request", "Enter the first and last day of the return period.")
+        if period_to < period_from or (period_to - period_from).days > 400:
+            raise ApiError(400, "bad_request", "The return period must end after it starts and be a year or less.")
+        filename = Path(str(data.get("filename", "")).replace("\\", "/")).name.strip()
+        ext = Path(filename).suffix.lower()
+        if not filename or len(filename) > 200 or ext not in RETURN_TYPES:
+            raise ApiError(400, "bad_request", "Upload the return as a PDF, Excel (.xlsx) or CSV file.")
+        try:
+            content = base64.b64decode(str(data.get("content", "")), validate=True)
+        except ValueError:
+            raise ApiError(400, "bad_request", "The file could not be read.")
+        if not content:
+            raise ApiError(400, "bad_request", "The file is empty.")
+        if len(content) > MAX_RETURN_BYTES:
+            raise ApiError(400, "bad_request", "The file is larger than 10 MB.")
+        content_type, magic = RETURN_TYPES[ext]
+        if magic and not content.startswith(magic):
+            raise ApiError(400, "bad_request", f"That file does not look like a {ext[1:].upper()} file.")
+        label = str(data.get("label") or "").strip()[:120] or filename
+        with connect() as conn:
+            tenant_detail(conn, tenant_id)
+            # EU stands for the IOSS / OSS return, which covers the client's EU member states.
+            ok = conn.execute(
+                "SELECT 1 FROM tenant_countries WHERE tenant_id = %s AND (country = %s OR (%s = 'EU' AND country = ANY(%s))) LIMIT 1",
+                (tenant_id, country, country, list(EU27))).fetchone()
+            if not ok:
+                raise ApiError(400, "bad_request", "That country is not in this client's report. Add it under Clients first.")
+            new_id = conn.execute(
+                """INSERT INTO tenant_returns (tenant_id, country, period_from, period_to, label, filename, content_type, size, data, uploaded_by)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text AS id""",
+                (tenant_id, country, period_from, period_to, label, filename, content_type, len(content), content, user["id"])).fetchone()["id"]
+            audit(conn, user["id"], "return.uploaded", tenant=tenant_id, return_id=new_id, country=country,
+                  period_from=period_from.isoformat(), period_to=period_to.isoformat())
+            return {"id": new_id, "returns": return_rows(conn, tenant_id)}
+
+    @app.delete("/api/admin/returns/{return_id}")
+    def delete_return(return_id: str, user=Depends(staff_user)):
+        return_id = valid_uuid(return_id)
+        with connect() as conn:
+            row = conn.execute("DELETE FROM tenant_returns WHERE id = %s RETURNING tenant_id", (return_id,)).fetchone()
+            if not row:
+                raise ApiError(404, "not_found", "We could not find that return.")
+            audit(conn, user["id"], "return.deleted", tenant=str(row["tenant_id"]), return_id=return_id)
+            return {"returns": return_rows(conn, row["tenant_id"])}
+
     # ------------------------------------------------------------ staff: clients
     def tenant_detail(conn, tenant_id):
         t = conn.execute("SELECT id::text AS id, name FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
@@ -360,7 +461,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
         source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (tenant_id,)).fetchone()
         t["shop_domain"] = source["ref"] if source else None
         t["countries"] = conn.execute(
-            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate "
+            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency "
             "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country",
             (tenant_id,)).fetchall()
         t["users"] = conn.execute(
@@ -432,11 +533,14 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
                             rate = None
                         if rate is None or not (0 < rate < 100) or rate != rate.quantize(Decimal("0.01")):
                             raise ApiError(400, "bad_request", f"The VAT rate included in prices for {code} must be a percentage like 21.")
-                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate))
+                    frequency = str(item.get("filing_frequency") or "").strip().lower() or None
+                    if frequency and frequency not in FREQUENCIES:
+                        raise ApiError(400, "bad_request", f"Choose how often the return for {code} is filed.")
+                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate, frequency))
                 conn.execute("DELETE FROM tenant_countries WHERE tenant_id = %s", (tenant_id,))
                 for row in rows:
-                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate) "
-                                 "VALUES (%s, %s, %s, %s, %s)", row)
+                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency) "
+                                 "VALUES (%s, %s, %s, %s, %s, %s)", row)
             audit(conn, user["id"], "tenant.updated", tenant=tenant_id, fields=sorted(k for k in data if k in ("name", "shop_domain", "countries")))
             return {"tenant": tenant_detail(conn, tenant_id)}
 

@@ -401,3 +401,8 @@ table.data tr.sub-row:hover{background:transparent}
 .eu-details>summary{cursor:pointer;font-weight:600;padding:10px 4px;color:var(--indigo, #4338ca)}
 .eu-details>summary:hover{text-decoration:underline}
 .preview-note{display:flex;align-items:center;justify-content:space-between;gap:12px}
+
+/* Returns page */
+.inline-form.wrap { flex-wrap: wrap; align-items: center; }
+.inline-form.wrap input[type="file"] { max-width: 280px; font-size: 13px; }
+a.btn-inline { text-decoration: none; display: inline-block; }

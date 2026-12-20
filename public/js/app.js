@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -21,6 +21,7 @@ const state = {
   admin: { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' },
   team: { status: 'idle', staff: [], me: null, notice: null, error: '' },
   preview: false, // staff seeing the report as the client's logins see it
+  returns: { status: 'idle', data: null, error: '', notice: null, busy: false },
 };
 let token = 0; // guards against an older response overwriting a newer screen
 const OPTIONS = countryOptions();
@@ -127,7 +128,7 @@ function renderShell() {
   const nav = (key, label, icon) => `<button class="nav-item ${state.view === key ? 'active' : ''}" data-action="nav" data-view="${key}">${icon}<span>${label}</span></button>`;
   return `<div class="shell">
     <aside class="sidebar">${brand()}${picker}
-      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${staffTools() ? nav('clients', 'Clients', ICONS.clients) + nav('team', 'Team', ICONS.shield) : ''}</nav>
+      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${nav('returns', 'Returns', ICONS.flag)}${staffTools() ? nav('clients', 'Clients', ICONS.clients) + nav('team', 'Team', ICONS.shield) : ''}</nav>
       <div class="sidebar-footer">
         <div class="viewer-company">${esc(staffTools() ? 'Taxcart staff' : tenant?.name ?? '')}</div><div class="viewer-label">${esc(state.preview ? 'Client view (preview)' : s.user.email)}</div>
         ${isStaff() && tenant ? `<button class="switch-btn ${state.preview ? 'on' : ''}" data-action="toggle-preview">${ICONS.globe}<span>${state.preview ? 'Back to staff view' : 'View as client'}</span></button>` : ''}
@@ -157,6 +158,7 @@ function renderMain() {
   if (state.view === 'account') return head('Change password', 'Changing it signs you out on your other devices.') + passwordForm(false);
   if (state.view === 'clients') return renderClients();
   if (state.view === 'team') return renderTeam();
+  if (state.view === 'returns') return renderReturns();
   const tenant = currentTenant();
   if (!tenant) {
     return head('Sales &amp; tax', '') + emptyState(isStaff() ? 'No clients yet. Add your first client under Clients.' : 'No company is linked to this login yet. Please contact your Taxcart representative.');
@@ -167,6 +169,17 @@ function renderMain() {
   if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading… the first report of the day can take up to a minute.</div>`;
   const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this report the way ${esc(tenant.name)}'s logins see it. Staff-only checks are hidden. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
   return top + banner + salesTaxReport(r.data, { staff: staffTools() });
+}
+
+function renderReturns() {
+  const tenant = currentTenant();
+  if (!tenant) return head('Returns', '') + emptyState('No company is linked to this login yet.');
+  const r = state.returns;
+  const top = head('Returns', `${tenant.name}: how often each return is filed, and a copy of every return we have lodged.`);
+  if (r.status === 'error') return top + errorState(r.error);
+  if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading…</div>`;
+  const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this page the way ${esc(tenant.name)}'s logins see it. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
+  return top + banner + returnsPage(r.data, { staff: staffTools(), notice: r.notice, busy: r.busy });
 }
 
 function renderTeam() {
@@ -248,6 +261,24 @@ async function loadClients() {
   paintMain();
 }
 
+async function loadReturns() {
+  const my = ++token;
+  const tenant = currentTenant();
+  if (!tenant || state.view !== 'returns') return;
+  state.returns = { ...state.returns, status: 'loading', error: '' };
+  paintMain();
+  try {
+    const data = await api.returns(tenant.id);
+    if (my !== token) return;
+    state.returns = { ...state.returns, status: 'ready', data, error: '' };
+  } catch (e) {
+    if (my !== token || state.screen !== 'app') return;
+    state.returns = { ...state.returns, status: 'error', error: e.message };
+  }
+  paintMain();
+}
+const returnsNotice = (text, error = false) => { state.returns.notice = { text, error }; paintMain(); };
+
 async function loadTeam() {
   const my = ++token;
   state.team = { ...state.team, status: 'loading', error: '' };
@@ -269,7 +300,7 @@ function teamResult(r, text = '') {
 }
 const teamError = (e) => { state.team.notice = { text: e.message, error: true }; paintMain(); };
 
-const load = () => (state.view === 'clients' ? loadClients() : state.view === 'team' ? loadTeam() : state.view === 'sales' ? loadReport() : undefined);
+const load = () => (state.view === 'clients' ? loadClients() : state.view === 'team' ? loadTeam() : state.view === 'returns' ? loadReturns() : state.view === 'sales' ? loadReport() : undefined);
 
 /** Copy what is typed in a client card into its draft, so a repaint does not lose it. */
 function syncDraft(tenantId) {
@@ -405,6 +436,24 @@ root.addEventListener('submit', async (ev) => {
       putTenant(tenant); notify(tenant.id, 'Client added. Connect their store, choose their countries, then add a login.');
       refreshSession();
     } catch (e) { notify(null, e.message, { error: true }); }
+  } else if (form.id === 'upload-return') {
+    const tenant = currentTenant(), file = form.elements.file.files?.[0];
+    const country = form.elements.country.value, from = form.elements.from.value, to = form.elements.to.value;
+    if (!file) return returnsNotice('Choose the return file.', true);
+    if (!country || !from || !to) return returnsNotice('Choose the country and the first and last day of the period.', true);
+    if (to < from) return returnsNotice('The period ends before it starts.', true);
+    if (file.size > 10 * 1024 * 1024) return returnsNotice('The file is larger than 10 MB.', true);
+    state.returns.busy = true; returnsNotice('');
+    try {
+      const content = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+        reader.onerror = () => reject(new Error('The file could not be read.'));
+        reader.readAsDataURL(file);
+      });
+      const r = await api.admin.uploadReturn(tenant.id, { country, period_from: from, period_to: to, filename: file.name, content });
+      state.returns.data.returns = r.returns; state.returns.busy = false; returnsNotice(`Uploaded ${file.name}.`);
+    } catch (e) { state.returns.busy = false; returnsNotice(e.message, true); }
   } else if (form.id === 'add-staff') {
     const email = form.elements.email.value.trim();
     if (!email) { state.team.notice = { text: 'Enter an email address.', error: true }; return paintMain(); }
@@ -422,7 +471,17 @@ root.addEventListener('submit', async (ev) => {
 
 root.addEventListener('change', (ev) => {
   const el = ev.target;
-  if (el.id === 'tenant') { state.tenantId = el.value; if (state.view !== 'sales') { state.view = 'sales'; render(); } loadReport(); }
+  if (el.id === 'tenant') {
+    state.tenantId = el.value; state.returns.notice = null;
+    if (state.view === 'returns') return loadReturns();
+    if (state.view !== 'sales') { state.view = 'sales'; render(); }
+    loadReport();
+  }
+  else if (el.id === 'return-file') {
+    const g = guessFromFileName(el.files?.[0]?.name ?? '');
+    const set = (id, v) => { const f = document.getElementById(id); if (f && v && [...(f.options ?? [{ value: v }])].some((o) => o.value === v)) f.value = v; };
+    set('return-country', g.country); set('return-from', g.from); set('return-to', g.to);
+  }
   else if (el.id === 'period') {
     const range = periodRange(el.value);
     state.period = range ? { key: el.value, ...range } : { ...state.period, key: 'custom' };
@@ -431,6 +490,9 @@ root.addEventListener('change', (ev) => {
   } else if (el.dataset.action === 'set-currency') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_currency = el.value || null;
+  } else if (el.dataset.action === 'set-frequency') {
+    syncDraft(el.dataset.tenant);
+    state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_frequency = el.value || null;
   } else if (el.dataset.action === 'set-included') {
     syncDraft(el.dataset.tenant);
   } else if (el.dataset.action === 'toggle-split') {
@@ -449,7 +511,16 @@ root.addEventListener('click', async (ev) => {
   else if (a === 'back-to-login') { state.login = freshLogin(); state.login.email = state.forgot.email; setScreen('login'); }
   else if (a === 'retry') load();
   else if (a === 'nav') { state.view = el.dataset.view; state.password = freshPassword(); admin.notice = null; state.team.notice = null; render(); load(); }
-  else if (a === 'toggle-preview') { state.preview = !state.preview; state.view = 'sales'; render(); if (state.report.status !== 'ready') loadReport(); }
+  else if (a === 'toggle-preview') {
+    state.preview = !state.preview;
+    if (state.view !== 'returns') state.view = 'sales';
+    render(); if (state.view === 'sales' && state.report.status !== 'ready') loadReport();
+  }
+  else if (a === 'delete-return') {
+    if (!confirmDelete()) return;
+    try { const r = await api.admin.deleteReturn(el.dataset.return); state.returns.data.returns = r.returns; returnsNotice('Return deleted.'); }
+    catch (e) { returnsNotice(e.message, true); }
+  }
   else if (a === 'reset-staff') { try { teamResult(await api.admin.resetStaff(el.dataset.user)); } catch (e) { teamError(e); } }
   else if (a === 'toggle-staff') {
     const disable = el.dataset.disabled !== '1';
@@ -463,7 +534,8 @@ root.addEventListener('click', async (ev) => {
     try { await api.logout(); } catch { /* either way, show the sign-in screen */ }
     state.session = null; token++; state.login = freshLogin(); state.report = { status: 'idle', data: null, error: '' };
     state.admin = { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' };
-    state.team = { status: 'idle', staff: [], me: null, notice: null, error: '' }; state.preview = false; setScreen('login');
+    state.team = { status: 'idle', staff: [], me: null, notice: null, error: '' }; state.preview = false;
+    state.returns = { status: 'idle', data: null, error: '', notice: null, busy: false }; setScreen('login');
   } else if (a === 'add-country') {
     const code = document.getElementById(`add-country-${id}`).value;
     if (!code) return;
@@ -471,7 +543,7 @@ root.addEventListener('click', async (ev) => {
     if (code === 'EU27') {
       // IOSS and OSS returns are in EUR for every member state, including those outside the euro.
       const have = new Set(list.map((c) => c.country));
-      EU27.filter((c) => !have.has(c)).forEach((c) => list.push({ country: c, split_by_region: false, filing_currency: 'EUR' }));
+      EU27.filter((c) => !have.has(c)).forEach((c) => list.push({ country: c, split_by_region: false, filing_currency: 'EUR', filing_frequency: 'monthly' }));
     } else {
       list.push({ country: code, split_by_region: code === 'US', filing_currency: defaultFilingCurrency(code) });
     }
@@ -511,6 +583,15 @@ root.addEventListener('click', async (ev) => {
     try { await navigator.clipboard.writeText(text); el.textContent = 'Copied'; } catch { el.textContent = 'Select and copy'; }
   }
 });
+
+// A delete cannot be undone, so it is checked in the page rather than with a browser dialog.
+let pendingDelete = null;
+function confirmDelete() {
+  const now = Date.now();
+  if (pendingDelete && now - pendingDelete < 5000) { pendingDelete = null; return true; }
+  pendingDelete = now; returnsNotice('Click Delete again within 5 seconds to remove this return for good.', true);
+  return false;
+}
 
 /** Re-read the client list (statuses changed) while keeping unsaved edits. */
 async function loadClientsQuietly() {

@@ -214,8 +214,8 @@ def test_staff_sets_up_a_client(portal):
     tid = make_tenant(staff)
     t = staff.get("/api/admin/tenants").json()["tenants"][0]
     assert t["id"] == tid and t["shop_domain"] == "shop-a.myshopify.com"
-    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None},
-                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None}]
+    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None, "filing_frequency": None},
+                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None, "filing_frequency": None}]
     added = staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "Owner@Acme.test"}, headers=H).json()
     assert added["email"] == "owner@acme.test" and len(added["temporary_password"]) >= 12
     assert [u["email"] for u in added["tenant"]["users"]] == ["owner@acme.test"]
@@ -231,6 +231,7 @@ def test_staff_sets_up_a_client(portal):
     {"countries": "US"}, {"name": ""}, {"countries": [{"country": "GB", "filing_currency": "POUND"}]},
     {"countries": [{"country": "NL", "vat_included_rate": "abc"}]}, {"countries": [{"country": "NL", "vat_included_rate": 0}]},
     {"countries": [{"country": "NL", "vat_included_rate": 120}]}, {"countries": [{"country": "NL", "vat_included_rate": "21.123"}]},
+    {"countries": [{"country": "GB", "filing_frequency": "weekly"}]},
 ])
 def test_bad_setup_values_are_rejected(portal, payload):
     staff = portal.staff()
@@ -406,7 +407,7 @@ def test_vat_included_rate_is_saved_and_sent_to_the_engine(portal):
     r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
         {"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21%"}]})
     assert r.status_code == 200, r.text
-    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00"}]
+    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00", "filing_frequency": None}]
     assert staff.get(f"/api/reports/sales-tax?tenant={tid}&date_from=2026-10-01&date_to=2026-10-31", headers=H).status_code == 200
     assert portal.included_calls[-1] == {"NL": "21.00"}
 
@@ -541,3 +542,67 @@ def test_team_staff_logins(portal):
     client = portal.client()
     client.post("/api/auth/login", json={"email": "client@acme.test", "password": "wrong"}, headers=H)
     assert portal.client().get("/api/admin/staff").status_code == 401
+
+
+# ---------------------------------------------------------------- filing frequency and filed returns
+import base64 as _b64
+
+PDF = b"%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF"
+
+
+def test_filing_frequency_is_saved_and_shown_in_the_report(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff)
+    r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "GB", "filing_currency": "GBP", "filing_frequency": "quarterly"},
+        {"country": "FR", "filing_currency": "EUR", "filing_frequency": "monthly"},
+        {"country": "DE", "filing_currency": "EUR", "filing_frequency": "monthly"}]})
+    assert r.status_code == 200, r.text
+    freq = {c["country"]: c["filing_frequency"] for c in r.json()["tenant"]["countries"]}
+    assert freq == {"GB": "quarterly", "FR": "monthly", "DE": "monthly"}
+    client = portal.client_login(staff, tid, "owner@acme.test")
+    data = client.get(f"/api/returns?tenant={tid}").json()
+    assert {c["country"]: c["filing_frequency"] for c in data["schedule"]} == freq
+    report = client.get(REPORT.format(tid)).json()
+    assert {c["country"]: c["filing_frequency"] for c in report["countries"]} == freq
+
+
+def test_staff_upload_returns_and_only_the_client_can_download(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff, countries=(("GB", False, "GBP"), ("FR", False, "EUR"), ("DE", False, "EUR")))
+    other = make_tenant(staff, name="Beta Ltd", shop="shop-b.myshopify.com")
+    url = f"/api/admin/tenants/{tid}/returns"
+    good = {"country": "EU", "period_from": "2026-06-01", "period_to": "2026-06-30",
+            "filename": "EAU BAGS IOSS 2026 06.pdf", "content": _b64.b64encode(PDF).decode()}
+    r = staff.post(url, json=good, headers=H)
+    assert r.status_code == 200, r.text
+    rid = r.json()["id"]
+    assert r.json()["returns"][0]["filename"] == "EAU BAGS IOSS 2026 06.pdf"
+    assert "data" not in r.json()["returns"][0]
+
+    # Wrong type, fake PDF, country not set up, bad period, too big: all refused.
+    for bad in ({"filename": "x.exe"}, {"content": _b64.b64encode(b"MZ not a pdf").decode()},
+                {"country": "NZ"}, {"period_to": "2026-05-01"}, {"content": "!!!"},
+                {"content": _b64.b64encode(b"%PDF-" + b"0" * (10 * 1024 * 1024)).decode()}):
+        assert staff.post(url, json={**good, **bad}, headers=H).status_code == 400, bad
+
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    listed = owner.get(f"/api/returns?tenant={tid}").json()["returns"]
+    assert [x["id"] for x in listed] == [rid]
+    d = owner.get(f"/api/returns/{rid}/download")
+    assert d.status_code == 200 and d.content == PDF
+    assert d.headers["content-type"] == "application/pdf"
+    assert d.headers["content-disposition"].startswith("attachment;")
+    assert d.headers["cache-control"] == "no-store"
+
+    # Another client's login cannot list or download it, and clients cannot upload or delete.
+    stranger = portal.client_login(staff, other, "someone@beta.test")
+    assert stranger.get(f"/api/returns?tenant={tid}").status_code == 404
+    assert stranger.get(f"/api/returns/{rid}/download").status_code == 404
+    assert owner.post(url, json=good, headers=H).status_code == 403
+    assert owner.delete(f"/api/admin/returns/{rid}", headers=H).status_code == 403
+    assert portal.client().get(f"/api/returns/{rid}/download").status_code == 401
+
+    # Staff can delete it.
+    assert staff.delete(f"/api/admin/returns/{rid}", headers=H).json()["returns"] == []
+    assert owner.get(f"/api/returns/{rid}/download").status_code == 404
