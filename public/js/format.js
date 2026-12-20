@@ -215,6 +215,7 @@ const EU_SET = new Set(EU27);
 const isEuEur = (c) => EU_SET.has(c.country) && c.filing_currency === 'EUR' && c.filing_total;
 const cents = (v) => Math.round(Number(v || 0) * 100);
 const fromCents = (n) => (n / 100).toFixed(2);
+const hasActivity = (t) => !!(t && (t.orders || cents(t.net_sales) || cents(t.refunded_tax) || cents(t.net_tax)));
 
 /** One card listing every EU member state in EUR, with the VAT rates for each and an EU total. */
 function euSummaryCard(list) {
@@ -224,7 +225,8 @@ function euSummaryCard(list) {
   const rows = [];
   for (const c of list) {
     const ft = c.filing_total;
-    if (!ft.orders) { quiet.push(countryName(c.country)); continue; }
+    // A member state with no new orders can still have a refund of an earlier sale, which must show.
+    if (!hasActivity(ft)) { quiet.push(countryName(c.country)); continue; }
     if (!ft.complete) incomplete = true;
     total.orders += ft.orders;
     for (const k of ['net_sales', 'tax_charged', 'refunded_tax', 'net_tax']) total[k] += cents(ft[k]);
@@ -295,7 +297,7 @@ export function salesTaxReport(report, { staff = true } = {}) {
   let cards;
   if (eu.length >= 2) {
     const euCodes = new Set(eu.map((c) => c.country));
-    const withSales = eu.filter((c) => c.parts.some((p) => p.orders));
+    const withSales = eu.filter((c) => c.parts.some(hasActivity));
     cards = report.countries.filter((c) => !euCodes.has(c.country)).map(countryCard).join('') + euSummaryCard(eu)
       + (withSales.length ? `<details class="eu-details"><summary>Details by EU member state (${withSales.length})</summary>${withSales.map(countryCard).join('')}</details>` : '');
   } else cards = report.countries.map(countryCard).join('');
