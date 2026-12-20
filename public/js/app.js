@@ -492,7 +492,11 @@ root.addEventListener('change', (ev) => {
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_currency = el.value || null;
   } else if (el.dataset.action === 'set-frequency') {
     syncDraft(el.dataset.tenant);
-    state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_frequency = el.value || null;
+    const list = state.admin.drafts[el.dataset.tenant].countries, row = list[Number(el.dataset.index)];
+    // EU member states filed in EUR share one IOSS / OSS return, so they share one frequency.
+    const euRow = (c) => EU27.includes(c.country) && c.filing_currency === 'EUR';
+    (euRow(row) ? list.filter(euRow) : [row]).forEach((c) => { c.filing_frequency = el.value || null; });
+    if (euRow(row)) paintMain();
   } else if (el.dataset.action === 'set-included') {
     syncDraft(el.dataset.tenant);
   } else if (el.dataset.action === 'toggle-split') {
