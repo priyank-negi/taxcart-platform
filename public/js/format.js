@@ -289,7 +289,9 @@ export function salesTaxReport(report, { staff = true } = {}) {
     const euCodes = new Set(eu.map((c) => c.country));
     cards = report.countries.filter((c) => !euCodes.has(c.country)).map(countryCard).join('') + euSummaryCard(eu, report.tenant?.eu_scheme);
   } else cards = report.countries.map(countryCard).join('');
-  const note = `<p class="foot-note">Periods use UTC dates. Sales are counted on the order date and refunds on the refund date. Amounts in a filing currency other than the store's are what the customer was charged, as recorded by Shopify. Taxable sales are worked back from the tax collected, so they can differ from net sales by a few cents.</p>`;
+  const tz = report.period?.timezone;
+  const tzText = !tz || tz === 'UTC' ? 'Periods use UTC dates.' : `Periods use the store's time zone (${esc(tz.replace(/_/g, ' '))}), the same as Shopify's own reports.`;
+  const note = `<p class="foot-note">${tzText} Sales are counted on the order date and refunds on the refund date. Amounts in a filing currency other than the store's are what the customer was charged, as recorded by Shopify. Taxable sales are worked back from the tax collected, so they can differ from net sales by a few cents.</p>`;
   return hero + marketplace + unconverted + cards + (report.review && staff ? reviewCard(report.review) : '') + note;
 }
 
