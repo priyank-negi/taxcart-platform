@@ -171,7 +171,7 @@ function singlePart(c, part) {
 }
 
 /* ---------------------------------------------------------------- filing frequency */
-export const FREQUENCIES = [['monthly', 'Monthly'], ['two_monthly', 'Every two months'], ['quarterly', 'Quarterly'], ['six_monthly', 'Every six months'], ['annual', 'Yearly']];
+export const FREQUENCIES = [['monthly', 'Monthly'], ['two_monthly', 'Two-monthly'], ['quarterly', 'Quarterly'], ['six_monthly', 'Six-monthly'], ['annual', 'Yearly']];
 export const frequencyLabel = (f) => FREQUENCIES.find(([k]) => k === f)?.[1] ?? '';
 /* IOSS returns are monthly and OSS returns quarterly, by law, so the scheme decides the EU frequency. */
 export const EU_SCHEMES = [['ioss', 'IOSS only'], ['oss', 'OSS only'], ['both', 'IOSS and OSS']];
