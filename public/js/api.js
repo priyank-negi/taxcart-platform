@@ -60,6 +60,7 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
     resetPassword: (token, new_password) => send('POST', '/api/auth/reset', { token, new_password }, { session: false }),
     session: () => call('/api/session'),
     salesTax: ({ tenant, from, to }) => call(`/api/reports/sales-tax?${qs({ tenant, date_from: from, date_to: to })}`),
+    orders: ({ tenant, from, to }) => call(`/api/reports/orders?${qs({ tenant, date_from: from, date_to: to })}`),
     returns: (tenant) => call(`/api/returns?${qs({ tenant })}`),
     admin: {
       tenants: () => call('/api/admin/tenants'),

@@ -406,3 +406,9 @@ table.data tr.sub-row:hover{background:transparent}
 .inline-form.wrap { flex-wrap: wrap; align-items: center; }
 .inline-form.wrap input[type="file"] { max-width: 280px; font-size: 13px; }
 a.btn-inline { text-decoration: none; display: inline-block; }
+
+/* Staff review lists */
+.review-head{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.review-table{margin-top:10px;max-height:340px;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.review-table table.data th{position:sticky;top:0;background:var(--canvas);z-index:1}
+.review-table a{color:inherit;font-weight:600}

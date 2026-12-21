@@ -196,20 +196,6 @@ function countryCard(c) {
   return `<section class="card list-card" data-country="${esc(c.country)}">${cardHead(c.split_by_region ? ICONS.flag : ICONS.globe, countryName(c.country), sub, right)}${body(main)}${extra}</section>`;
 }
 
-function reviewCard(review) {
-  const ex = review.exceptions;
-  const list = (title, help, items) => `<div class="review-block"><div class="review-title">${esc(title)} <span class="status-chip ${items.length ? 'approaching' : 'registered'}">${items.length}</span></div><div class="muted">${esc(help)}</div>${
-    items.length ? `<div class="review-items">${items.map((o) => `<span class="order-chip">${esc(o.name ?? o.order_id)}${o.country ? ` · ${esc(o.country)}${o.province ? `-${esc(o.province)}` : ''}` : ''}</span>`).join('')}</div>` : ''}</div>`;
-  const outside = review.outside_selection.length
-    ? `<div class="review-block"><div class="review-title">Sales outside the selected countries</div><div class="muted">Not in this client's report. Add the country if it should be.</div><div class="review-items">${review.outside_selection.map((o) => `<span class="order-chip">${esc(countryName(o.country))}: ${esc(o.orders)} ${o.orders === 1 ? 'order' : 'orders'}, ${esc(formatMoney(o.net_sales, o.currency))}</span>`).join('')}</div></div>`
-    : '';
-  return `<section class="card list-card review-card">${cardHead(ICONS.shield, 'For review', 'Visible to Taxcart staff only')}
-    ${list('No usable destination', 'The order has no country, or no state where one is needed, so it cannot be assigned.', ex.missing_destination)}
-    ${list('No tax charged', 'Full destination and not exempt, but no tax. May be correct where the client is not registered.', ex.untaxed)}
-    ${list('Refund does not add up', 'The tax reduction Shopify reports is not explained by the refunds on file.', ex.refund_mismatch)}
-    ${outside}</section>`;
-}
-
 /* ---------------------------------------------------------------- EU (IOSS / OSS) in one place */
 const EU_SET = new Set(EU27);
 const isEuEur = (c) => EU_SET.has(c.country) && c.filing_currency === 'EUR' && c.filing_total;
@@ -496,4 +482,98 @@ export function returnsPage(data, { staff = false, notice = null, busy = false }
       <div class="muted spaced">PDF, Excel or CSV, up to 10 MB. Country and period are filled in from the file name where possible, so check them before uploading. The client can download it straight away.</div>${msg}</form>`;
   }
   return scheduleCard + upload + listCard;
+}
+
+/* ---------------------------------------------------------------- staff review: order by order */
+// Values above which the seller does not charge VAT or GST at checkout; tax is paid at import instead.
+// Judged on what the customer was charged (excluding tax, including shipping), so it is approximate.
+const THRESHOLDS = { GB: ['GBP', 135], NZ: ['NZD', 1000], ...Object.fromEntries(EU27.map((c) => [c, ['EUR', 150]])) };
+const SYMBOL = { GBP: '£', NZD: 'NZ$', EUR: '€' };
+
+/** A plain-English reading of an order with no tax, for the team to act on. */
+export function untaxedNote(o) {
+  const t = THRESHOLDS[o.country];
+  if (!t) return 'No tax charged. Check whether the client is registered there.';
+  const [cur, limit] = t;
+  const label = `${SYMBOL[cur] ?? `${cur} `}${limit.toLocaleString('en-AU')}`;
+  if (o.charged_currency !== cur) return `Charged in ${o.charged_currency}, so check the value against ${label}.`;
+  return Number(o.charged_net_sales) > limit
+    ? `Over ${label}: no tax at checkout is expected, it is paid at import. Leave off the return.`
+    : `${label} or less: tax should have been charged. Due on the return even though not collected.`;
+}
+const isOver = (o) => { const t = THRESHOLDS[o.country]; return !!t && o.charged_currency === t[0] && Number(o.charged_net_sales) > t[1]; };
+const channelName = (s) => ({ pos: 'In store (POS)', web: 'Online store', shopify_draft_order: 'Draft order', iphone: 'Shopify app', android: 'Shopify app' }[s] ?? (s ? `App ${s}` : 'Unknown'));
+const orderDate = (iso) => (iso ? formatDate(String(iso).slice(0, 10)) : '');
+const orderLink = (shop, o) => (shop && o.order_id
+  ? `<a href="https://${esc(shop)}/admin/orders/${esc(o.order_id)}" target="_blank" rel="noopener noreferrer">${esc(o.name ?? o.order_id)}</a>`
+  : esc(o.name ?? o.order_id));
+const destination = (o) => (o.country ? `${esc(countryName(o.country))}${o.province ? ` <span class="muted">${esc(o.province)}</span>` : ''}` : '<span class="muted">None</span>');
+const charged = (o) => (o.charged_currency ? formatMoney(o.charged_net_sales, o.charged_currency) : formatMoney(o.net_sales, o.currency));
+
+function orderTable(shop, rows, columns) {
+  const head = columns.map(([label]) => `<th>${esc(label)}</th>`).join('');
+  const body = rows.map((o) => `<tr>${columns.map(([label, fn]) => td(label, fn(o))).join('')}</tr>`).join('');
+  return `<div class="table-card review-table"><table class="data"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table></div>`;
+}
+
+/** The review lists the card shows, each with its rows, for the table and the CSV download. */
+export function reviewLists(review) {
+  const ex = review.exceptions;
+  const pos = ex.missing_destination.filter((o) => o.source_name === 'pos');
+  const noAddress = ex.missing_destination.filter((o) => o.source_name !== 'pos');
+  const untaxed = [...ex.untaxed].sort((a, b) => Number(isOver(a)) - Number(isOver(b)));
+  return { pos, noAddress, untaxed, refunds: ex.refund_mismatch };
+}
+
+export function reviewCard(review) {
+  const shop = review.shop;
+  const { pos, noAddress, untaxed, refunds } = reviewLists(review);
+  const chip = (n) => `<span class="status-chip ${n ? 'approaching' : 'registered'}">${n}</span>`;
+  const download = (list, n) => (n ? `<button class="btn-inline" data-action="download-review" data-list="${list}">Download CSV</button>` : '');
+  const block = (title, help, n, list, table) => `<div class="review-block"><div class="review-head"><div><div class="review-title">${esc(title)} ${chip(n)}</div><div class="muted">${esc(help)}</div></div>${download(list, n)}</div>${n ? table : ''}</div>`;
+
+  const due = untaxed.filter((o) => THRESHOLDS[o.country] && !isOver(o) && o.charged_currency === THRESHOLDS[o.country][0]).length;
+  const posLine = pos.length
+    ? `<div class="review-block"><div class="review-title">In-store sales with no shipping address <span class="status-chip registered">${pos.length}</span></div><div class="muted">Sold over the counter, so they belong to the store's own country. Nothing to do for overseas returns.</div></div>`
+    : '';
+  const outside = review.outside_selection.length
+    ? `<div class="review-block"><div class="review-title">Sales outside the selected countries</div><div class="muted">Not in this client's report. Add the country if it should be.</div><div class="review-items">${review.outside_selection.map((o) => `<span class="order-chip">${esc(countryName(o.country))}: ${esc(o.orders)} ${o.orders === 1 ? 'order' : 'orders'}, ${esc(formatMoney(o.net_sales, o.currency))}</span>`).join('')}</div></div>`
+    : '';
+  return `<section class="card list-card review-card">${cardHead(ICONS.shield, 'For review', 'Visible to Taxcart staff only. Order numbers open the order in Shopify.',
+    '<div class="card-head-right"><button class="btn-inline" data-action="download-orders">Download every order (CSV)</button></div>')}
+    ${block('No tax charged', `Full destination and not exempt, but no tax.${due ? ` ${due} look due on the return even though nothing was collected.` : ''}`, untaxed.length, 'untaxed',
+      orderTable(shop, untaxed, [['Order', (o) => orderLink(shop, o)], ['Date', (o) => esc(orderDate(o.processed_at))], ['Destination', destination],
+        ['Charged (excl. tax)', (o) => esc(charged(o))], ['What it means', (o) => `<span class="${isOver(o) ? 'muted' : ''}">${esc(untaxedNote(o))}</span>`]]))}
+    ${block('Online orders with no usable destination', 'No country, or no state where one is needed, so the sale cannot be put on a return. Fix the address in Shopify or decide where it belongs.', noAddress.length, 'no_address',
+      orderTable(shop, noAddress, [['Order', (o) => orderLink(shop, o)], ['Date', (o) => esc(orderDate(o.processed_at))], ['Channel', (o) => esc(channelName(o.source_name))],
+        ['Destination', destination], ['Charged (excl. tax)', (o) => esc(charged(o))], ['Tax', (o) => esc(formatMoney(o.charged_tax ?? o.tax_charged, o.charged_currency ?? o.currency))]]))}
+    ${block('Refund does not add up', 'The tax reduction Shopify reports is not explained by the refunds on file. Usually a refund detail we did not receive.', refunds.length, 'refunds',
+      orderTable(shop, refunds, [['Order', (o) => orderLink(shop, o)], ['Date', (o) => esc(orderDate(o.processed_at))],
+        ['Tax reduced per Shopify', (o) => esc(amount(o.tax_reduction_per_shopify))], ['Refunded tax on file', (o) => esc(amount(o.refunded_tax_captured))]]))}
+    ${posLine}${outside}</section>`;
+}
+
+const ORDER_CSV = ['Order', 'Order ID', 'Date (UTC)', 'Country', 'State / region', 'City', 'Channel', 'Charged currency', 'Net sales charged', 'Tax charged', 'Store currency', 'Net sales (store currency)', 'Tax (store currency)', 'Note', 'Shopify link'];
+function orderCsvRow(shop, o, note = '') {
+  return [safeText(o.name), o.order_id, String(o.processed_at ?? '').slice(0, 10), o.country ?? '', safeText(o.province ?? ''), safeText(o.city ?? ''), channelName(o.source_name),
+    o.charged_currency ?? '', amount(o.charged_net_sales), amount(o.charged_tax), o.currency ?? '', amount(o.net_sales), amount(o.tax_charged), note,
+    shop && o.order_id ? `https://${shop}/admin/orders/${o.order_id}` : ''];
+}
+const toCsv = (rows) => rows.map((r) => r.map(cell).join(',')).join('\r\n') + '\r\n';
+
+/** One review list as CSV: untaxed, no_address or refunds. */
+export function reviewCsv(review, list) {
+  const lists = reviewLists(review), shop = review.shop;
+  if (list === 'refunds') {
+    return toCsv([['Order', 'Order ID', 'Date (UTC)', 'Tax reduced per Shopify', 'Refunded tax on file', 'Shopify link'],
+      ...lists.refunds.map((o) => [safeText(o.name), o.order_id, String(o.processed_at ?? '').slice(0, 10), amount(o.tax_reduction_per_shopify), amount(o.refunded_tax_captured), shop ? `https://${shop}/admin/orders/${o.order_id}` : ''])]);
+  }
+  const rows = list === 'untaxed' ? lists.untaxed : lists.noAddress;
+  return toCsv([ORDER_CSV, ...rows.map((o) => orderCsvRow(shop, o, list === 'untaxed' ? untaxedNote(o) : ''))]);
+}
+
+/** Every order in the period as CSV, with a note on untaxed ones. */
+export function ordersCsv(data, shop) {
+  return toCsv([ORDER_CSV, ...data.orders.map((o) => orderCsvRow(shop, o,
+    Number(o.charged_tax ?? o.tax_charged) === 0 && !o.tax_exempt && o.country ? untaxedNote(o) : ''))]);
 }

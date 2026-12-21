@@ -62,14 +62,15 @@ SUMMARY = {
 
 
 class Portal:
-    def __init__(self):
+    def __init__(self, resend_api_key=""):
         with psycopg.connect(DB) as conn:
             conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         self.engine_calls = []
         self.engine_error = None
         settings = config.Settings(
             database_url=DB, engine_url="http://engine.invalid", engine_key="k", origins=("http://localhost",),
-            session_days=7, cookie_secure=False, bootstrap_email=ADMIN[0], bootstrap_password=ADMIN[1])
+            session_days=7, cookie_secure=False, bootstrap_email=ADMIN[0], bootstrap_password=ADMIN[1],
+            resend_api_key=resend_api_key)
 
         def fake_fetch(_settings, shop, date_from, date_to, countries, split, filing=None, included=None):
             self.engine_calls.append((shop, date_from, date_to, countries, split, filing))
@@ -78,7 +79,11 @@ class Portal:
                 raise self.engine_error
             return SUMMARY
 
-        self.app = create_app(settings, fetch_summary=fake_fetch)
+        def fake_orders(_settings, shop, date_from, date_to, countries):
+            self.order_calls = getattr(self, "order_calls", []) + [(shop, countries)]
+            return {"truncated": False, "orders": [{"name": "#1", "order_id": 1, "country": "GB"}]}
+
+        self.app = create_app(settings, fetch_summary=fake_fetch, fetch_orders=fake_orders)
 
     def client(self):
         return TestClient(self.app, base_url="http://localhost")
@@ -606,3 +611,40 @@ def test_staff_upload_returns_and_only_the_client_can_download(portal):
     # Staff can delete it.
     assert staff.delete(f"/api/admin/returns/{rid}", headers=H).json()["returns"] == []
     assert owner.get(f"/api/returns/{rid}/download").status_code == 404
+
+
+def test_new_logins_get_an_email_to_choose_their_password(monkeypatch):
+    from portal import mailer
+    sent = []
+    monkeypatch.setattr(mailer, "send", lambda _s, to, subject, text, html: sent.append((to, subject, text)) or True)
+    portal = Portal(resend_api_key="test-key")
+    staff = portal.staff()
+    tid = make_tenant(staff, name="EAU Bags")
+
+    r = staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "claudine@eau.test"}, headers=H).json()
+    assert r["emailed"] and r["temporary_password"] is None
+    to, subject, text = sent[-1]
+    assert to == "claudine@eau.test" and subject == "Your Taxcart login" and "for EAU Bags" in text
+    assert "\u2014" not in text
+    token = text.split("#reset=")[1].split()[0]
+    c = portal.client()
+    assert c.post("/api/auth/reset", json={"token": token, "new_password": "claudine-own-password"}, headers=H).status_code == 200
+    assert c.get(REPORT.format(tid)).status_code == 200          # signed in, no forced change
+
+    r = staff.post("/api/admin/staff", json={"email": "stef@taxcart.test"}, headers=H).json()
+    assert r["emailed"] and r["temporary_password"] is None and sent[-1][0] == "stef@taxcart.test"
+    stef = next(u for u in r["staff"] if u["email"] == "stef@taxcart.test")
+    r = staff.post(f"/api/admin/staff/{stef['id']}/reset-password", headers=H).json()
+    assert r["emailed"] and sent[-1][1] == "Choose a new Taxcart password"
+
+
+def test_staff_can_list_every_order_and_clients_cannot(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff)
+    url = f"/api/reports/orders?tenant={tid}&date_from=2026-08-01&date_to=2026-09-30"
+    r = staff.get(url)
+    assert r.status_code == 200 and r.json()["shop"] == "shop-a.myshopify.com" and r.json()["orders"][0]["name"] == "#1"
+    assert portal.order_calls[-1] == ("shop-a.myshopify.com", ["GB", "US"])
+    assert staff.get(REPORT.format(tid)).json()["review"]["shop"] == "shop-a.myshopify.com"
+    client = portal.client_login(staff, tid, "owner@acme.test")
+    assert client.get(url).status_code == 403

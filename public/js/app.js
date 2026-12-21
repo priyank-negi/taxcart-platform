@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, reviewCsv, ordersCsv } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -68,7 +68,6 @@ function renderLogin() {
     ${err}${info}
     <button class="btn btn-primary" type="submit" ${l.busy ? 'disabled' : ''}>${l.busy ? 'Signing in…' : 'Sign in'}</button>
     <button class="btn btn-ghost" type="button" data-action="forgot">Forgot your password?</button>
-    <p class="otp-note">Access is by invitation. Your Taxcart representative can set up a login for you.</p>
   </form>`);
 }
 
@@ -190,7 +189,7 @@ function renderTeam() {
   const temp = n?.password ? tempPasswordNotice(n) : '';
   const add = `<form class="card add-client" id="add-staff" novalidate><label class="field-label" for="new-staff">Add a staff login</label>
     <div class="inline-form"><input class="text-input" id="new-staff" name="email" type="email" placeholder="name@taxcart.com.au" autocomplete="off"><button class="btn-inline" type="submit">Add staff</button></div>
-    <div class="muted spaced">They can sign in with the temporary password shown once, or set their own with "Forgot your password?" on the sign-in page.</div>${msg}${temp}</form>`;
+    <div class="muted spaced">We email them a link to choose their password. The link works for 7 days; after that they can use "Forgot your password?" on the sign-in page.</div>${msg}${temp}</form>`;
   if (t.status === 'error') return top + errorState(t.error);
   if (t.status !== 'ready') return `${top}<div class="loading" role="status">Loading…</div>`;
   const status = (u) => u.disabled ? '<span class="status-chip ended">Disabled</span>' : u.must_change_password ? '<span class="status-chip approaching">Awaiting first sign-in</span>' : '<span class="status-chip registered">Active</span>';
@@ -294,6 +293,7 @@ async function loadTeam() {
   paintMain();
 }
 function teamResult(r, text = '') {
+  if (r.emailed) text = text || `We have emailed ${r.email} a link to choose their password (it works for 7 days).`;
   state.team = { ...state.team, status: 'ready', staff: r.staff, me: r.me,
     notice: r.temporary_password ? { text, email: r.email, password: r.temporary_password } : { text } };
   paintMain();
@@ -464,7 +464,8 @@ root.addEventListener('submit', async (ev) => {
     try {
       const r = await api.admin.addUser(id, email);
       putTenant(r.tenant, true);
-      notify(id, r.temporary_password ? '' : `${r.email} already has a login, so they keep their existing password.`, r.temporary_password ? { email: r.email, password: r.temporary_password } : {});
+      if (r.emailed) notify(id, `Login added. We have emailed ${r.email} a link to choose their password (it works for 7 days).`);
+      else notify(id, r.temporary_password ? '' : `${r.email} already has a login, so they keep their existing password.`, r.temporary_password ? { email: r.email, password: r.temporary_password } : {});
     } catch (e) { notify(id, e.message, { error: true }); }
   }
 });
@@ -564,7 +565,9 @@ root.addEventListener('click', async (ev) => {
     try {
       const r = await api.admin.resetPassword(el.dataset.user);
       const owner = admin.tenants.find((t) => t.users.some((u) => u.id === el.dataset.user));
-      await loadClientsQuietly(); notify(owner?.id ?? null, '', { email: r.email, password: r.temporary_password });
+      await loadClientsQuietly();
+      if (r.emailed) notify(owner?.id ?? null, `Password reset. We have emailed ${r.email} a link to choose a new one.`);
+      else notify(owner?.id ?? null, '', { email: r.email, password: r.temporary_password });
     } catch (e) { notify(el.closest('[data-tenant-card]')?.dataset.tenantCard ?? null, e.message, { error: true }); }
   } else if (a === 'toggle-user') {
     const card = el.closest('[data-tenant-card]')?.dataset.tenantCard ?? null;
@@ -582,6 +585,19 @@ root.addEventListener('click', async (ev) => {
     const link = Object.assign(document.createElement('a'), { href: url, download: csvFileName(report, country) });
     document.body.append(link); link.click(); link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } else if (a === 'download-review') {
+    const report = state.report.data;
+    if (!report?.review) return;
+    saveCsv(reviewCsv(report.review, el.dataset.list), `${report.tenant.name} ${el.dataset.list} ${report.period.date_from} to ${report.period.date_to}.csv`);
+  } else if (a === 'download-orders') {
+    const tenant = currentTenant(), p = state.period;
+    const label = el.textContent; el.textContent = 'Preparing…'; el.disabled = true;
+    try {
+      const data = await api.orders({ tenant: tenant.id, from: p.from, to: p.to });
+      saveCsv(ordersCsv(data, data.shop), `${tenant.name} orders ${p.from} to ${p.to}.csv`);
+      el.textContent = data.truncated ? 'Downloaded (first 20,000 orders)' : label;
+    } catch (e) { el.textContent = e.message; }
+    el.disabled = false;
   } else if (a === 'copy-temp') {
     const text = document.getElementById('temp-pass')?.textContent ?? '';
     try { await navigator.clipboard.writeText(text); el.textContent = 'Copied'; } catch { el.textContent = 'Select and copy'; }
@@ -595,6 +611,13 @@ function confirmDelete() {
   if (pendingDelete && now - pendingDelete < 5000) { pendingDelete = null; return true; }
   pendingDelete = now; returnsNotice('Click Delete again within 5 seconds to remove this return for good.', true);
   return false;
+}
+
+function saveCsv(text, name) {
+  const url = URL.createObjectURL(new Blob(['\ufeff', text], { type: 'text/csv;charset=utf-8' }));
+  const link = Object.assign(document.createElement('a'), { href: url, download: name.replace(/[\\/:*?"<>|]/g, '-') });
+  document.body.append(link); link.click(); link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 /** Re-read the client list (statuses changed) while keeping unsaved edits. */

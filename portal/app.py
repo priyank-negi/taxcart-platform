@@ -1,5 +1,6 @@
 """Taxcart client portal: sign-in, client setup for staff, and the sales and tax report."""
 import base64
+from html import escape
 import hashlib
 import json
 import logging
@@ -33,6 +34,7 @@ RETURN_TYPES = {".pdf": ("application/pdf", b"%PDF-"),
                 ".xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK\x03\x04"),
                 ".csv": ("text/csv", None)}
 RESET_MINUTES = 30            # how long an emailed reset link works
+INVITE_DAYS = 7               # how long a "set your password" link for a new login works
 RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
 RESET_PER_IP_HOUR = 20        # reset requests one network can make per hour
 FORGOT_MESSAGE = ("If that email has a Taxcart login, we have sent it a link to choose a new password. "
@@ -56,7 +58,7 @@ class ApiError(Exception):
         self.status, self.code, self.message = status, code, message
 
 
-def create_app(settings=None, fetch_summary=engine.fetch_summary):
+def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=engine.fetch_orders):
     settings = settings or config.load()
     db.migrate(settings.database_url)
     _bootstrap_admin(settings)
@@ -244,6 +246,41 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
                 "<p>The Taxcart team</p>")
         return text, html
 
+    def invite_email(link, email, company, reset=False):
+        where = f" for {company}" if company else ""
+        if reset:
+            opening = f"We have reset the password for your Taxcart login{where}. Use the link below to choose a new one."
+            subject = "Choose a new Taxcart password"
+        else:
+            opening = f"You now have a login to the Taxcart portal{where}. Use the link below to choose your password and sign in."
+            subject = "Your Taxcart login"
+        days = f"{INVITE_DAYS} days"
+        text = (f"Hi,\n\n{opening}\n\n{link}\n\nYou sign in with this email address: {email}\n\n"
+                f"The link works for {days} and can be used once. After that, use \"Forgot your password?\" "
+                "on the sign-in page to get a new one.\n\nThe Taxcart team")
+        html = (f"<p>Hi,</p><p>{escape(opening)}</p>"
+                f'<p><a href="{link}" style="display:inline-block;background:#111;color:#fff;padding:10px 18px;'
+                'border-radius:6px;text-decoration:none">Choose your password</a></p>'
+                f"<p>You sign in with this email address: <strong>{escape(email)}</strong></p>"
+                f"<p>The link works for {days} and can be used once. After that, use \"Forgot your password?\" "
+                "on the sign-in page to get a new one.</p><p>The Taxcart team</p>")
+        return subject, text, html
+
+    def send_invite(conn, request, background, user_id, email, company=None, reset=False):
+        """Email a one-time link to choose a password. False when email is not set up, so the caller
+        falls back to showing a temporary password."""
+        if not settings.resend_api_key:
+            return False
+        origin = (request.headers.get("origin") or "").rstrip("/")
+        base = origin if origin in settings.origins else settings.origins[0]
+        token = security.new_session_token()
+        conn.execute("DELETE FROM password_resets WHERE user_id = %s AND used_at IS NULL", (user_id,))
+        conn.execute("INSERT INTO password_resets (token_hash, user_id, expires_at) VALUES (%s, %s, %s)",
+                     (security.token_hash(token), user_id, datetime.now(timezone.utc) + timedelta(days=INVITE_DAYS)))
+        subject, text, html = invite_email(f"{base}/#reset={token}", email, company, reset)
+        background.add_task(mailer.send, settings, email, subject, text, html)
+        return True
+
     @app.post("/api/auth/forgot")
     async def forgot_password(request: Request, background: BackgroundTasks):
         data = await body(request)
@@ -360,7 +397,26 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
                                     {c["country"]: c["vat_included_rate"] for c in configured if c["vat_included_rate"]})
         except engine.EngineError as e:
             raise ApiError(e.status, "report_unavailable", str(e))
-        return {**base, "status": "ready", **engine.shape(summary, configured, user["is_staff"])}
+        shaped = engine.shape(summary, configured, user["is_staff"])
+        if "review" in shaped:
+            shaped["review"]["shop"] = source["ref"]   # for links to each order in Shopify admin
+        return {**base, "status": "ready", **shaped}
+
+    @app.get("/api/reports/orders")
+    def report_orders(tenant: str, date_from: date, date_to: date, user=Depends(staff_user)):
+        if date_to < date_from or (date_to - date_from).days > MAX_REPORT_DAYS:
+            raise ApiError(400, "bad_request", "Choose a period of 13 months or less.")
+        with connect() as conn:
+            row = tenant_for(conn, user, tenant)
+            source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (row["id"],)).fetchone()
+            countries = [r["country"] for r in conn.execute("SELECT country FROM tenant_countries WHERE tenant_id = %s ORDER BY country", (row["id"],))]
+        if not source or not countries:
+            raise ApiError(400, "not_set_up", "Connect the store and choose countries first.")
+        try:
+            data = fetch_orders(settings, source["ref"], date_from, date_to, countries)
+        except engine.EngineError as e:
+            raise ApiError(e.status, "report_unavailable", str(e))
+        return {"shop": source["ref"], "truncated": data.get("truncated", False), "orders": data["orders"]}
 
     # ------------------------------------------------------------ filed returns
     def return_rows(conn, tenant_id):
@@ -545,7 +601,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             return {"tenant": tenant_detail(conn, tenant_id)}
 
     @app.post("/api/admin/tenants/{tenant_id}/users")
-    async def admin_add_user(tenant_id: str, request: Request, user=Depends(staff_user)):
+    async def admin_add_user(tenant_id: str, request: Request, background: BackgroundTasks, user=Depends(staff_user)):
         tenant_id = valid_uuid(tenant_id)
         email = str((await body(request)).get("email", "")).strip().lower()
         if not EMAIL_RE.match(email) or len(email) > 254:
@@ -562,8 +618,13 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
                                        (email, security.hash_password(temp))).fetchone()["id"]
             conn.execute("INSERT INTO tenant_members (tenant_id, user_id) VALUES (%s, %s) ON CONFLICT DO NOTHING", (tenant_id, user_id))
             audit(conn, user["id"], "tenant.user_added", tenant=tenant_id, user=str(user_id), created=temp is not None)
-            # The temporary password is returned this once and never stored in readable form.
-            return {"tenant": tenant_detail(conn, tenant_id), "temporary_password": temp, "email": email}
+            emailed = False
+            if temp:
+                company = conn.execute("SELECT name FROM tenants WHERE id = %s", (tenant_id,)).fetchone()["name"]
+                emailed = send_invite(conn, request, background, user_id, email, company)
+            # Without email, the temporary password is returned this once and never stored in readable form.
+            return {"tenant": tenant_detail(conn, tenant_id), "temporary_password": None if emailed else temp,
+                    "emailed": emailed, "email": email}
 
     @app.delete("/api/admin/tenants/{tenant_id}/users/{user_id}")
     def admin_remove_user(tenant_id: str, user_id: str, user=Depends(staff_user)):
@@ -574,7 +635,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             return {"tenant": tenant_detail(conn, tenant_id)}
 
     @app.post("/api/admin/users/{user_id}/reset-password")
-    def admin_reset_password(user_id: str, user=Depends(staff_user)):
+    def admin_reset_password(user_id: str, request: Request, background: BackgroundTasks, user=Depends(staff_user)):
         user_id = valid_uuid(user_id)
         temp = security.temp_password()
         with connect() as conn:
@@ -585,7 +646,8 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
                 raise ApiError(404, "not_found", "We could not find that login.")
             conn.execute("DELETE FROM sessions WHERE user_id = %s", (user_id,))
             audit(conn, user["id"], "user.password_reset", user=user_id)
-            return {"email": row["email"], "temporary_password": temp}
+            emailed = send_invite(conn, request, background, user_id, row["email"], reset=True)
+            return {"email": row["email"], "temporary_password": None if emailed else temp, "emailed": emailed}
 
     @app.put("/api/admin/users/{user_id}")
     async def admin_update_user(user_id: str, request: Request, user=Depends(staff_user)):
@@ -615,7 +677,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             return {"staff": staff_list(conn), "me": str(user["id"])}
 
     @app.post("/api/admin/staff")
-    async def admin_add_staff(request: Request, user=Depends(staff_user)):
+    async def admin_add_staff(request: Request, background: BackgroundTasks, user=Depends(staff_user)):
         email = str((await body(request)).get("email", "")).strip().lower()
         if not EMAIL_RE.match(email) or len(email) > 254:
             raise ApiError(400, "bad_request", "Enter a valid email address.")
@@ -630,7 +692,9 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             uid = conn.execute("INSERT INTO users (email, password_hash, is_staff, must_change_password) "
                                "VALUES (%s, %s, true, true) RETURNING id", (email, security.hash_password(temp))).fetchone()["id"]
             audit(conn, user["id"], "staff.added", user=str(uid))
-            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email, "temporary_password": temp}
+            emailed = send_invite(conn, request, background, uid, email)
+            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email,
+                    "temporary_password": None if emailed else temp, "emailed": emailed}
 
     def other_staff(conn, me, staff_id):
         if staff_id == str(me):
@@ -653,7 +717,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             return {"staff": staff_list(conn), "me": str(user["id"])}
 
     @app.post("/api/admin/staff/{staff_id}/reset-password")
-    def admin_reset_staff(staff_id: str, user=Depends(staff_user)):
+    def admin_reset_staff(staff_id: str, request: Request, background: BackgroundTasks, user=Depends(staff_user)):
         staff_id = valid_uuid(staff_id)
         temp = security.temp_password()
         with connect() as conn:
@@ -663,7 +727,9 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary):
             conn.execute("DELETE FROM sessions WHERE user_id = %s", (staff_id,))
             conn.execute("DELETE FROM login_attempts WHERE email_key = %s", (security.email_key(email),))
             audit(conn, user["id"], "staff.password_reset", user=staff_id)
-            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email, "temporary_password": temp}
+            emailed = send_invite(conn, request, background, staff_id, email, reset=True)
+            return {"staff": staff_list(conn), "me": str(user["id"]), "email": email,
+                    "temporary_password": None if emailed else temp, "emailed": emailed}
 
     @app.get("/api/{rest:path}")
     def api_not_found(rest: str):

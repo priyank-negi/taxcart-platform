@@ -41,6 +41,23 @@ def fetch_summary(settings, shop, date_from, date_to, countries, split, filing=N
         raise EngineError("The reporting service could not be reached. Please try again in a minute.", 503)
 
 
+def fetch_orders(settings, shop, date_from, date_to, countries):
+    """Every order in the period for these countries, one row each (staff checks)."""
+    query = urllib.parse.urlencode({"shop": shop, "date_from": date_from.isoformat(),
+                                    "date_to": date_to.isoformat(), "countries": ",".join(countries)})
+    req = urllib.request.Request(f"{settings.engine_url}/reports/orders?{query}",
+                                 headers={"X-Internal-Key": settings.engine_key})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:
+            return json.loads(resp.read())
+    except urllib.error.HTTPError as e:
+        if e.code in (429, 502, 503, 504):
+            raise EngineError("The reporting service is starting up. Please try again in a minute.", 503)
+        raise EngineError("The reporting service returned an error.")
+    except (urllib.error.URLError, TimeoutError, ValueError):
+        raise EngineError("The reporting service could not be reached. Please try again in a minute.", 503)
+
+
 def _d(value):
     return Decimal(value or "0")
 
