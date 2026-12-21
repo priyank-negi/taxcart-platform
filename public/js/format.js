@@ -142,13 +142,34 @@ function otherCurrencyNote(c, part) {
 
 function splitPart(c, part) {
   const cur = part.currency;
-  const rows = part.regions.map((r) => `<tr>
+  // Only the states the client is registered in are listed; the rest are added up in one row.
+  const reg = new Set((c.registered_regions ?? []).map((x) => x.toUpperCase()));
+  let regions = part.regions;
+  let others = null;
+  if (reg.size) {
+    regions = part.regions.filter((r) => reg.has(String(r.region ?? '').toUpperCase()))
+      .sort((a, b) => regionName(c.country, a.region).localeCompare(regionName(c.country, b.region)));
+    const rest = part.regions.filter((r) => !reg.has(String(r.region ?? '').toUpperCase()));
+    if (rest.length) {
+      const sum = (k) => rest.reduce((n, r) => n + Number(r[k] || 0), 0);
+      others = { orders: rest.reduce((n, r) => n + r.orders, 0), net_sales: sum('net_sales'), tax_charged: sum('tax_charged'),
+        refunded_tax: sum('refunded_tax'), net_tax: sum('net_tax'), names: rest.map((r) => r.region || '?').sort() };
+    }
+  }
+  const otherRow = others ? `<tr class="others-row">
+    ${td('State / region', `<strong>Other states</strong> <span class="muted">not registered (${others.names.length})</span><div class="muted small">${esc(others.names.join(', '))}</div>`)}
+    ${td('Orders', esc(others.orders), 'right num')}
+    ${td('Net sales', esc(formatMoney(others.net_sales, cur)), 'right num')}
+    ${td('Tax collected', esc(formatMoney(others.tax_charged, cur)), 'right num')}
+    ${td('Tax refunded', esc(formatMoney(others.refunded_tax, cur)), 'right num')}
+    ${td('Net tax', `<strong>${esc(formatMoney(others.net_tax, cur))}</strong>`, 'right num')}</tr>` : '';
+  const rows = regions.map((r) => `<tr>
     ${td('State / region', `<strong>${esc(regionName(c.country, r.region))}</strong>${r.region ? '' : ' <span class="status-chip approaching">Needs review</span>'}`)}
     ${td('Orders', esc(r.orders), 'right num')}
     ${td('Net sales', esc(formatMoney(r.net_sales, cur)), 'right num')}
     ${td('Tax collected', esc(formatMoney(r.tax_charged, cur)), 'right num')}
     ${td('Tax refunded', esc(formatMoney(r.refunded_tax, cur)), 'right num')}
-    ${td('Net tax', `<strong>${esc(formatMoney(r.net_tax, cur))}</strong>`, 'right num')}</tr>${componentRows(r.components, cur)}${marketplaceRow(r.marketplace_tax, cur)}`).join('');
+    ${td('Net tax', `<strong>${esc(formatMoney(r.net_tax, cur))}</strong>`, 'right num')}</tr>${componentRows(r.components, cur)}${marketplaceRow(r.marketplace_tax, cur)}`).join('') + otherRow;
   return part.regions.length
     ? `<div class="table-card"><table class="data"><thead><tr><th>State / region</th><th class="right">Orders</th><th class="right">Net sales</th><th class="right">Tax collected</th><th class="right">Tax refunded</th><th class="right">Net tax</th></tr></thead><tbody>${rows}</tbody></table></div>`
     : '<div class="card-body-note">No sales in this period.</div>';
@@ -184,6 +205,16 @@ function groupFrequency(list) {
 }
 const withFrequency = (text, label) => (label ? `${text} · ${label === 'Varies' ? 'Return frequency varies' : label.includes(',') ? label : `${label} returns`}` : text);
 
+/* Cards a viewer has folded away, remembered in this browser. */
+let folded = new Set();
+try { folded = new Set(JSON.parse(localStorage.getItem('taxcart.folded') || '[]')); } catch { /* storage unavailable */ }
+export function toggleFolded(key, fold) {
+  if (fold ?? !folded.has(key)) folded.add(key); else folded.delete(key);
+  try { localStorage.setItem('taxcart.folded', JSON.stringify([...folded])); } catch { /* storage unavailable */ }
+}
+export const isFolded = (key) => folded.has(key);
+const foldButton = (key, name) => `<button class="fold-btn" data-action="toggle-card" data-card="${esc(key)}" aria-expanded="${folded.has(key) ? 'false' : 'true'}" aria-label="${folded.has(key) ? 'Show' : 'Hide'} ${esc(name)} details">${folded.has(key) ? 'Show' : 'Hide'}</button>`;
+
 function countryCard(c) {
   const [main, ...others] = c.parts;
   const body = (part) => workedOutNote(part) + (c.split_by_region ? splitPart(c, part) : singlePart(c, part));
@@ -195,9 +226,9 @@ function countryCard(c) {
   const subParts = [];
   if (ft && ft.converted_parts) subParts.push('includes converted orders');
   if (leftOver.length) subParts.push(`plus ${leftOver.map((p) => esc(formatMoney(p.net_tax, p.currency))).join(', ')} not converted`);
-  const right = `<div class="card-head-right"><button class="btn-inline" data-action="download-csv" data-country="${esc(c.country)}" aria-label="Download ${esc(countryName(c.country))} as CSV">Download CSV</button>
+  const right = `<div class="card-head-right">${foldButton(c.country, countryName(c.country))}<button class="btn-inline" data-action="download-csv" data-country="${esc(c.country)}" aria-label="Download ${esc(countryName(c.country))} as CSV">Download CSV</button>
     <div class="card-total"><div class="card-total-num num">${esc(headline)}</div><div class="card-sub">Net tax${subParts.length ? ` · ${subParts.join(' · ')}` : ''}</div></div></div>`;
-  return `<section class="card list-card" data-country="${esc(c.country)}">${cardHead(c.split_by_region ? ICONS.flag : ICONS.globe, countryName(c.country), sub, right)}${body(main)}${extra}</section>`;
+  return `<section class="card list-card${folded.has(c.country) ? ' folded' : ''}" data-country="${esc(c.country)}">${cardHead(c.split_by_region ? ICONS.flag : ICONS.globe, countryName(c.country), sub, right)}${body(main)}${extra}</section>`;
 }
 
 /* ---------------------------------------------------------------- EU (IOSS / OSS) in one place */
@@ -245,9 +276,9 @@ function euSummaryCard(list, scheme = null) {
     quiet.length && rows.length ? `<div class="card-foot">No sales in: ${esc(quiet.join(', '))}.</div>` : '',
     '<div class="card-foot muted">IOSS covers parcels worth up to EUR 150. Sales above that are included here, so check them before filing an IOSS return.</div>',
   ].join('');
-  const right = `<div class="card-head-right"><button class="btn-inline" data-action="download-csv" data-country="EU" aria-label="Download the EU summary as CSV">Download CSV</button>
+  const right = `<div class="card-head-right">${foldButton('EU', euLabel(scheme))}<button class="btn-inline" data-action="download-csv" data-country="EU" aria-label="Download the EU summary as CSV">Download CSV</button>
     <div class="card-total"><div class="card-total-num num">${esc(t('net_tax'))}</div><div class="card-sub">Net tax, all EU${incomplete ? ' · incomplete' : ''}</div></div></div>`;
-  return `<section class="card list-card eu-card" data-country="EU">${cardHead(ICONS.globe, euLabel(scheme), withFrequency(`${list.length} member states · Filed in EUR`, euFrequency(scheme, list)), right)}${table}${notes}</section>`;
+  return `<section class="card list-card eu-card${folded.has('EU') ? ' folded' : ''}" data-country="EU">${cardHead(ICONS.globe, euLabel(scheme), withFrequency(`${list.length} member states · Filed in EUR`, euFrequency(scheme, list)), right)}${table}${notes}</section>`;
 }
 
 export function salesTaxReport(report, { staff = true } = {}) {
@@ -268,10 +299,20 @@ export function salesTaxReport(report, { staff = true } = {}) {
       <div class="hero-stat-chips">${chip(formatMoney(t.net_sales, t.currency), 'Net sales')}${chip(orders, orders === 1 ? 'Order' : 'Orders')}${chip(formatMoney(t.refunded_tax, t.currency), 'Tax refunded')}</div></div>`;
   } else {
     // Different currencies are never added together, so each gets its own figure.
-    hero = `<div class="hero-stat"><div class="hero-stat-left"><div class="hero-stat-label">Net tax collected, by currency</div>
-      <div class="hero-multi">${totals.map((t) => `<div class="hero-multi-num num">${esc(formatMoney(t.net_tax, t.currency))}</div>`).join('')}</div>
-      <div class="hero-stat-sub">${esc(period)}, after refunds. Different currencies are never added together.</div></div>
-      <div class="hero-stat-chips">${chip(orders, orders === 1 ? 'Order' : 'Orders')}</div></div>`;
+    // One tile per filing currency, named after the return(s) it belongs to.
+    const owner = (cur) => {
+      const list = report.countries.filter((c) => c.filing_currency === cur);
+      const eu = list.filter((c) => EU_SET.has(c.country));
+      const names = list.filter((c) => !EU_SET.has(c.country)).map((c) => countryName(c.country));
+      if (eu.length >= 2) names.push(euLabel(report.tenant?.eu_scheme));
+      else names.push(...eu.map((c) => countryName(c.country)));
+      return names.join(' · ') || cur;
+    };
+    hero = `<div class="hero-stat hero-multi-wrap"><div class="hero-top"><div><div class="hero-stat-label">Net tax collected, by currency</div>
+      <div class="hero-stat-sub">${esc(period)}, after refunds. Currencies are never added together.</div></div>
+      <div class="hero-orders"><span class="num">${esc(orders.toLocaleString('en-AU'))}</span> ${orders === 1 ? 'order' : 'orders'}</div></div>
+      <div class="hero-tiles">${totals.map((t) => `<div class="hero-tile"><div class="hero-tile-label">${esc(owner(t.currency))}</div>
+        <div class="hero-tile-num num"><span class="cur">${esc(t.currency)}</span> ${esc(formatMoney(t.net_tax, t.currency).replace(t.currency, '').trim())}</div></div>`).join('')}</div></div>`;
   }
   const mp = totals.filter((t) => Number(t.marketplace_tax) > 0);
   const marketplace = mp.length ? `<div class="sync-note">${esc(mp.map((t) => formatMoney(t.marketplace_tax, t.currency)).join(' and '))} of the tax shown was collected and remitted by a marketplace on your behalf. It is included in the figures below and marked where it applies.</div>` : '';
@@ -383,6 +424,7 @@ export function clientCard(t, draft, options, notice) {
         <option value="" ${c.filing_currency ? '' : 'selected'}>Store currency</option>${currencyOptions().map((code) => `<option value="${esc(code)}" ${c.filing_currency === code ? 'selected' : ''}>${esc(code)}</option>`).join('')}</select></label>
       <label class="check">Returns <select class="filter-select small-select" data-action="set-frequency" data-tenant="${id}" data-index="${i}" aria-label="How often the return for ${esc(countryName(c.country))} is filed">
         <option value="" ${c.filing_frequency ? '' : 'selected'}>Not set</option>${FREQUENCIES.map(([k, label]) => `<option value="${k}" ${c.filing_frequency === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      ${c.split_by_region ? `<label class="check" title="Only these states are listed one by one in the report; sales elsewhere are added up in one row. Leave empty to list every state.">Registered in <input class="filter-select regions-input" type="text" maxlength="400" placeholder="all states, or e.g. CA, NY, TX" data-action="set-regions" data-tenant="${id}" data-index="${i}" value="${esc((c.registered_regions ?? []).join(', '))}" aria-label="States ${esc(countryName(c.country))} is registered in"></label>` : ''}
       <label class="check" title="Use when the client's prices include VAT but Shopify charges none. VAT is then worked out of the price on orders with no tax.">Prices include VAT <input class="filter-select small-select rate-input" type="text" inputmode="decimal" maxlength="6" placeholder="no" data-action="set-included" data-tenant="${id}" data-index="${i}" value="${esc(c.vat_included_rate ? String(Number(c.vat_included_rate)) : '')}" aria-label="VAT rate included in prices for ${esc(countryName(c.country))}, in percent"> %</label>
       <button class="link-btn" data-action="remove-country" data-tenant="${id}" data-index="${i}">Remove</button></div>`).join('');
   const taken = new Set(draft.countries.map((c) => c.country));
@@ -449,7 +491,8 @@ export function guessFromFileName(name) {
       : /payment|receipt|remittance/i.test(n) ? 'payment'
         : /certificate|registration|confirmation of reg/i.test(n) ? 'registration'
           : /return|IOSS|\bOSS\b|VAT|GST/i.test(n) && ext === 'pdf' ? 'return' : 'other';
-  const country = /IOSS|\bOSS\b/i.test(n) ? 'EU' : /\bNZ\b|New Zealand/i.test(n) ? 'NZ' : /\bUK\b|\bGB\b|United Kingdom/i.test(n) ? 'GB' : '';
+  const country = /IOSS|\bOSS\b/i.test(n) ? 'EU' : /\bNZ\b|New Zealand/i.test(n) ? 'NZ' : /\bUK\b|\bGB\b|United Kingdom/i.test(n) ? 'GB'
+    : /\bUS\b|United States|sales tax/i.test(n) ? 'US' : /\bNL\b|Netherlands/i.test(n) ? 'NL' : /\bDE\b|Germany/i.test(n) ? 'DE' : '';
   let m = /(20\d\d)\D{1,3}(\d{1,2})\D{1,6}(20\d\d)\D{1,3}(\d{1,2})\b/.exec(n);           // 2026 08 - 2026 09
   if (m && +m[2] <= 12 && +m[4] <= 12) return { kind, country, from: `${m[1]}-${pad(m[2])}-01`, to: monthEnd(+m[3], +m[4]) };
   m = /(20\d\d)\s*Q([1-4])/i.exec(n);

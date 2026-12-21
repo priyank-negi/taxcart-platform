@@ -394,7 +394,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'",
                                   (row["id"],)).fetchone()
             configured = conn.execute(
-                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency "
+                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions "
                 "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
         base = {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]}}
         if not source or not configured:
@@ -555,7 +555,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (tenant_id,)).fetchone()
         t["shop_domain"] = source["ref"] if source else None
         t["countries"] = conn.execute(
-            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency "
+            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions "
             "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country",
             (tenant_id,)).fetchall()
         t["users"] = conn.execute(
@@ -635,11 +635,17 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                     frequency = str(item.get("filing_frequency") or "").strip().lower() or None
                     if frequency and frequency not in FREQUENCIES:
                         raise ApiError(400, "bad_request", f"Choose how often the return for {code} is filed.")
-                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate, frequency))
+                    regions = item.get("registered_regions") or []
+                    if isinstance(regions, str):
+                        regions = regions.split(",")
+                    regions = sorted({str(x).strip().upper() for x in regions if str(x).strip()})
+                    if len(regions) > 80 or any(not re.fullmatch(r"[A-Z0-9]{1,3}", x) for x in regions):
+                        raise ApiError(400, "bad_request", f"Enter the registered states for {code} as short codes, for example CA, NY, TX.")
+                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate, frequency, regions or None))
                 conn.execute("DELETE FROM tenant_countries WHERE tenant_id = %s", (tenant_id,))
                 for row in rows:
-                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency) "
-                                 "VALUES (%s, %s, %s, %s, %s, %s)", row)
+                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency, registered_regions) "
+                                 "VALUES (%s, %s, %s, %s, %s, %s, %s)", row)
             audit(conn, user["id"], "tenant.updated", tenant=tenant_id, fields=sorted(k for k in data if k in ("name", "shop_domain", "countries")))
             return {"tenant": tenant_detail(conn, tenant_id)}
 
@@ -757,6 +763,17 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             if disabled:
                 conn.execute("DELETE FROM sessions WHERE user_id = %s", (staff_id,))
             audit(conn, user["id"], "staff.disabled" if disabled else "staff.enabled", user=staff_id)
+            return {"staff": staff_list(conn), "me": str(user["id"])}
+
+    @app.delete("/api/admin/staff/{staff_id}")
+    def admin_remove_staff(staff_id: str, user=Depends(staff_user)):
+        """Take someone off the team. Their login stays, with access only to the clients it is linked to."""
+        staff_id = valid_uuid(staff_id)
+        with connect() as conn:
+            other_staff(conn, user["id"], staff_id)
+            conn.execute("UPDATE users SET is_staff = false WHERE id = %s", (staff_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id = %s", (staff_id,))   # signed out, so the change applies now
+            audit(conn, user["id"], "staff.removed", user=staff_id)
             return {"staff": staff_list(conn), "me": str(user["id"])}
 
     @app.post("/api/admin/staff/{staff_id}/reset-password")

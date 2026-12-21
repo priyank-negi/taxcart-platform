@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, kindVisibleByDefault, reviewCsv, ordersCsv } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, kindVisibleByDefault, reviewCsv, ordersCsv, toggleFolded } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -150,7 +150,7 @@ function periodControls() {
     : '';
   return `<div class="toolbar period"><label class="visually-hidden" for="period">Period</label>
     <select id="period" class="filter-select">${PERIODS.map(([k, label]) => `<option value="${k}" ${k === p.key ? 'selected' : ''}>${label}</option>`).join('')}</select>${custom}
-    ${state.report.status === 'ready' && state.report.data.status === 'ready' ? '<button class="btn-inline" data-action="download-csv">Download all countries</button>' : ''}</div>`;
+    ${state.report.status === 'ready' && state.report.data.status === 'ready' ? '<button class="btn-inline" data-action="fold-all">Hide all details</button><button class="btn-inline" data-action="unfold-all">Show all</button><button class="btn-inline" data-action="download-csv">Download all countries</button>' : ''}</div>`;
 }
 
 function renderMain() {
@@ -199,7 +199,8 @@ function renderTeam() {
   const status = (u) => u.disabled ? '<span class="status-chip ended">Disabled</span>' : u.must_change_password ? '<span class="status-chip approaching">Awaiting first sign-in</span>' : '<span class="status-chip registered">Active</span>';
   const rows = t.staff.map((u) => `<div class="user-row"><span class="user-email">${esc(u.email)}${u.id === t.me ? ' <span class="muted">(you)</span>' : ''}</span>${status(u)}
     <span class="user-actions">${u.id === t.me ? '' : `<button class="link-btn" data-action="reset-staff" data-user="${esc(u.id)}">Reset password</button>
-    <button class="link-btn" data-action="toggle-staff" data-user="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? 'Enable' : 'Disable'}</button>`}</span></div>`).join('');
+    <button class="link-btn" data-action="toggle-staff" data-user="${esc(u.id)}" data-disabled="${u.disabled ? '1' : '0'}">${u.disabled ? 'Enable' : 'Disable'}</button>
+    <button class="link-btn danger" data-action="remove-staff" data-user="${esc(u.id)}" title="Keeps their login for any client it is linked to">Remove from team</button>`}</span></div>`).join('');
   return top + add + `<section class="card list-card"><div class="client-body"><div class="field-label">Staff logins</div><div class="user-list">${rows}</div></div></section>`;
 }
 
@@ -492,6 +493,10 @@ root.addEventListener('change', (ev) => {
   } else if (el.dataset.action === 'set-currency') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_currency = el.value || null;
+  } else if (el.dataset.action === 'set-regions') {
+    syncDraft(el.dataset.tenant);
+    state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].registered_regions =
+      el.value.split(/[\s,;]+/).map((x) => x.trim().toUpperCase()).filter(Boolean);
   } else if (el.dataset.action === 'set-frequency') {
     syncDraft(el.dataset.tenant);
     const list = state.admin.drafts[el.dataset.tenant].countries, row = list[Number(el.dataset.index)];
@@ -566,6 +571,14 @@ root.addEventListener('click', async (ev) => {
   else if (a === 'toggle-staff') {
     const disable = el.dataset.disabled !== '1';
     try { teamResult(await api.admin.setStaffDisabled(el.dataset.user, disable), disable ? 'Staff login disabled and signed out.' : 'Staff login enabled.'); } catch (e) { teamError(e); }
+  }
+  else if (a === 'toggle-card') { toggleFolded(el.dataset.card); paintMain(); }
+  else if (a === 'fold-all' || a === 'unfold-all') {
+    for (const c of state.report.data?.countries ?? []) toggleFolded(EU27.includes(c.country) ? 'EU' : c.country, a === 'fold-all');
+    paintMain();
+  }
+  else if (a === 'remove-staff') {
+    try { teamResult(await api.admin.removeStaff(el.dataset.user), 'Removed from the team. They keep any client logins they had.'); } catch (e) { teamError(e); }
   }
   else if (a === 'apply-period') {
     const from = document.getElementById('from').value, to = document.getElementById('to').value;

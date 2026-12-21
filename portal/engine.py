@@ -179,6 +179,7 @@ def shape(summary, configured, staff):
             parts.append(part)
         countries.append({"country": code, "split_by_region": split, "filing_currency": filing,
                           "filing_frequency": entry.get("filing_frequency"),
+                          "registered_regions": entry.get("registered_regions") or [],
                           "parts": parts, "filing_total": _filing_total(filing, parts)})
 
     # Headline totals in the currencies the returns are filed in: converted parts count in

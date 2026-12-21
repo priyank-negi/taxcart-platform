@@ -219,8 +219,8 @@ def test_staff_sets_up_a_client(portal):
     tid = make_tenant(staff)
     t = staff.get("/api/admin/tenants").json()["tenants"][0]
     assert t["id"] == tid and t["shop_domain"] == "shop-a.myshopify.com"
-    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None, "filing_frequency": None},
-                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None, "filing_frequency": None}]
+    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None, "filing_frequency": None, "registered_regions": None},
+                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None, "filing_frequency": None, "registered_regions": None}]
     added = staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "Owner@Acme.test"}, headers=H).json()
     assert added["email"] == "owner@acme.test" and len(added["temporary_password"]) >= 12
     assert [u["email"] for u in added["tenant"]["users"]] == ["owner@acme.test"]
@@ -412,7 +412,7 @@ def test_vat_included_rate_is_saved_and_sent_to_the_engine(portal):
     r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
         {"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21%"}]})
     assert r.status_code == 200, r.text
-    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00", "filing_frequency": None}]
+    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00", "filing_frequency": None, "registered_regions": None}]
     assert staff.get(f"/api/reports/sales-tax?tenant={tid}&date_from=2026-10-01&date_to=2026-10-31", headers=H).status_code == 200
     assert portal.included_calls[-1] == {"NL": "21.00"}
 
@@ -684,3 +684,23 @@ def test_internal_files_stay_with_staff_until_shared(portal):
     assert [x["id"] for x in owner.get(f"/api/returns?tenant={tid}").json()["returns"]] == [wid]
     assert owner.get(f"/api/returns/{wid}/download").status_code == 200
     assert owner.put(f"/api/admin/returns/{wid}", json={"visible_to_client": False}, headers=H).status_code == 403
+
+
+def test_registered_states_and_removing_staff(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff)
+    r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "US", "split_by_region": True, "registered_regions": "ny, ca,CA"}]})
+    assert r.status_code == 200 and r.json()["tenant"]["countries"][0]["registered_regions"] == ["CA", "NY"]
+    assert staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "US", "registered_regions": ["California!"]}]}).status_code == 400
+    report = staff.get(REPORT.format(tid)).json()
+    assert report["countries"][0]["registered_regions"] == ["CA", "NY"]
+
+    r = staff.post("/api/admin/staff", json={"email": "harry@taxcart.test"}, headers=H).json()
+    harry = next(u for u in r["staff"] if u["email"] == "harry@taxcart.test")
+    staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "harry@taxcart.test"}, headers=H)
+    r = staff.delete(f"/api/admin/staff/{harry['id']}", headers=H)
+    assert r.status_code == 200 and all(u["email"] != "harry@taxcart.test" for u in r.json()["staff"])
+    users = staff.get("/api/admin/tenants", headers=H).json()["tenants"]
+    assert any(u["email"] == "harry@taxcart.test" for t in users for u in t["users"])

@@ -72,6 +72,7 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
       setDisabled: (userId, disabled) => send('PUT', `/api/admin/users/${enc(userId)}`, { disabled }),
       staff: () => call('/api/admin/staff'),
       addStaff: (email) => send('POST', '/api/admin/staff', { email }),
+      removeStaff: (staffId) => send('DELETE', `/api/admin/staff/${enc(staffId)}`),
       setStaffDisabled: (staffId, disabled) => send('PUT', `/api/admin/staff/${enc(staffId)}`, { disabled }),
       resetStaff: (staffId) => send('POST', `/api/admin/staff/${enc(staffId)}/reset-password`),
       uploadReturn: (id, payload) => send('POST', `/api/admin/tenants/${enc(id)}/returns`, payload),

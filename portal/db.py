@@ -98,6 +98,8 @@ ADDED_COLUMNS = [
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_frequency TEXT",
     # Which EU scheme the client files under: ioss (monthly), oss (quarterly) or both. NULL = not set.
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS eu_scheme TEXT",
+    # States or regions the client is registered in (e.g. US states), shown one by one in the report.
+    "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS registered_regions TEXT[]",
     # Files kept per client: filed returns and anything else staff upload, shared with the client or internal.
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'return'",
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS visible_to_client BOOLEAN NOT NULL DEFAULT true",
