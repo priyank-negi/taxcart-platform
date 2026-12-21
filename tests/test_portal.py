@@ -648,3 +648,39 @@ def test_staff_can_list_every_order_and_clients_cannot(portal):
     assert staff.get(REPORT.format(tid)).json()["review"]["shop"] == "shop-a.myshopify.com"
     client = portal.client_login(staff, tid, "owner@acme.test")
     assert client.get(url).status_code == 403
+
+
+def test_eu_scheme_is_saved_and_shown(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff, countries=(("FR", False, "EUR"), ("DE", False, "EUR")))
+    assert staff.put(f"/api/admin/tenants/{tid}", json={"eu_scheme": "both-ish"}, headers=H).status_code == 400
+    r = staff.put(f"/api/admin/tenants/{tid}", json={"eu_scheme": "ioss"}, headers=H)
+    assert r.status_code == 200 and r.json()["tenant"]["eu_scheme"] == "ioss"
+    assert staff.get(f"/api/returns?tenant={tid}").json()["tenant"]["eu_scheme"] == "ioss"
+    assert staff.get(f"/api/admin/tenants/{tid}", headers=H).json().get("tenant", {}).get("eu_scheme", "ioss") == "ioss"
+
+
+def test_internal_files_stay_with_staff_until_shared(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff, countries=(("GB", False, "GBP"),))
+    url = f"/api/admin/tenants/{tid}/returns"
+    xlsx = _b64.b64encode(b"PK\x03\x04 working").decode()
+    r = staff.post(url, json={"kind": "working", "country": "GB", "period_from": "2026-08-01", "period_to": "2026-09-30",
+                              "filename": "UK VAT working.xlsx", "content": xlsx}, headers=H)
+    assert r.status_code == 200, r.text
+    wid = r.json()["id"]
+    assert r.json()["returns"][0]["visible_to_client"] is False
+    # A note with no country or period is fine for anything but a filed return.
+    assert staff.post(url, json={"kind": "correspondence", "filename": "email.eml", "content": _b64.b64encode(b"From: x").decode()}, headers=H).status_code == 200
+    assert staff.post(url, json={"kind": "return", "filename": "r.pdf", "content": _b64.b64encode(PDF).decode()}, headers=H).status_code == 400
+    assert staff.post(url, json={"kind": "secret", "filename": "r.pdf", "content": _b64.b64encode(PDF).decode()}, headers=H).status_code == 400
+
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    assert owner.get(f"/api/returns?tenant={tid}").json()["returns"] == []
+    assert owner.get(f"/api/returns/{wid}/download").status_code == 404
+    assert len(staff.get(f"/api/returns?tenant={tid}").json()["returns"]) == 2
+
+    assert staff.put(f"/api/admin/returns/{wid}", json={"visible_to_client": True}, headers=H).status_code == 200
+    assert [x["id"] for x in owner.get(f"/api/returns?tenant={tid}").json()["returns"]] == [wid]
+    assert owner.get(f"/api/returns/{wid}/download").status_code == 200
+    assert owner.put(f"/api/admin/returns/{wid}", json={"visible_to_client": False}, headers=H).status_code == 403

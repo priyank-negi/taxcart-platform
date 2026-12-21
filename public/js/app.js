@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, reviewCsv, ordersCsv } from './format.js';
+import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, kindVisibleByDefault, reviewCsv, ordersCsv } from './format.js';
 
 const root = document.getElementById('app');
 const freshLogin = (info = '') => ({ busy: false, error: '', info, email: '' });
@@ -21,7 +21,7 @@ const state = {
   admin: { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' },
   team: { status: 'idle', staff: [], me: null, notice: null, error: '' },
   preview: false, // staff seeing the report as the client's logins see it
-  returns: { status: 'idle', data: null, error: '', notice: null, busy: false },
+  returns: { status: 'idle', data: null, error: '', notice: null, busy: false, pending: [] },
 };
 let token = 0; // guards against an older response overwriting a newer screen
 const OPTIONS = countryOptions();
@@ -165,7 +165,11 @@ function renderMain() {
   const r = state.report;
   const top = head('Sales &amp; tax', `${tenant.name}: sales and the tax collected on them, by country.`, periodControls());
   if (r.status === 'error') return top + errorState(r.error);
-  if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading… the first report of the day can take up to a minute.</div>`;
+  if (r.status !== 'ready') {
+    // Only mention a wait if there really is one.
+    setTimeout(() => { const el = document.querySelector('.loading[data-report]'); if (el) el.textContent = 'Still working on it. A long period can take up to a minute.'; }, 8000);
+    return `${top}<div class="loading" role="status" data-report>Loading…</div>`;
+  }
   const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this report the way ${esc(tenant.name)}'s logins see it. Staff-only checks are hidden. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
   return top + banner + salesTaxReport(r.data, { staff: staffTools() });
 }
@@ -178,7 +182,7 @@ function renderReturns() {
   if (r.status === 'error') return top + errorState(r.error);
   if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading…</div>`;
   const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this page the way ${esc(tenant.name)}'s logins see it. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
-  return top + banner + returnsPage(r.data, { staff: staffTools(), notice: r.notice, busy: r.busy });
+  return top + banner + returnsPage(r.data, { staff: staffTools(), notice: r.notice, busy: r.busy, pending: r.pending });
 }
 
 function renderTeam() {
@@ -234,7 +238,7 @@ async function loadReport() {
   paintMain();
 }
 
-const draftOf = (t) => ({ name: t.name, shop_domain: t.shop_domain ?? '', countries: t.countries.map((c) => ({ ...c })) });
+const draftOf = (t) => ({ name: t.name, shop_domain: t.shop_domain ?? '', eu_scheme: t.eu_scheme ?? '', countries: t.countries.map((c) => ({ ...c })) });
 
 function putTenant(t, keepDraft = false) {
   const a = state.admin;
@@ -307,6 +311,8 @@ function syncDraft(tenantId) {
   const d = state.admin.drafts[tenantId];
   const name = document.getElementById(`name-${tenantId}`), shop = document.getElementById(`shop-${tenantId}`);
   if (d && name && shop) { d.name = name.value; d.shop_domain = shop.value; }
+  const scheme = document.getElementById(`scheme-${tenantId}`);
+  if (d && scheme) d.eu_scheme = scheme.value;
   if (d) {
     document.querySelectorAll(`[data-action="set-included"][data-tenant="${tenantId}"]`).forEach((el) => {
       const c = d.countries[Number(el.dataset.index)];
@@ -436,24 +442,6 @@ root.addEventListener('submit', async (ev) => {
       putTenant(tenant); notify(tenant.id, 'Client added. Connect their store, choose their countries, then add a login.');
       refreshSession();
     } catch (e) { notify(null, e.message, { error: true }); }
-  } else if (form.id === 'upload-return') {
-    const tenant = currentTenant(), file = form.elements.file.files?.[0];
-    const country = form.elements.country.value, from = form.elements.from.value, to = form.elements.to.value;
-    if (!file) return returnsNotice('Choose the return file.', true);
-    if (!country || !from || !to) return returnsNotice('Choose the country and the first and last day of the period.', true);
-    if (to < from) return returnsNotice('The period ends before it starts.', true);
-    if (file.size > 10 * 1024 * 1024) return returnsNotice('The file is larger than 10 MB.', true);
-    state.returns.busy = true; returnsNotice('');
-    try {
-      const content = await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
-        reader.onerror = () => reject(new Error('The file could not be read.'));
-        reader.readAsDataURL(file);
-      });
-      const r = await api.admin.uploadReturn(tenant.id, { country, period_from: from, period_to: to, filename: file.name, content });
-      state.returns.data.returns = r.returns; state.returns.busy = false; returnsNotice(`Uploaded ${file.name}.`);
-    } catch (e) { state.returns.busy = false; returnsNotice(e.message, true); }
   } else if (form.id === 'add-staff') {
     const email = form.elements.email.value.trim();
     if (!email) { state.team.notice = { text: 'Enter an email address.', error: true }; return paintMain(); }
@@ -478,10 +466,23 @@ root.addEventListener('change', (ev) => {
     if (state.view !== 'sales') { state.view = 'sales'; render(); }
     loadReport();
   }
-  else if (el.id === 'return-file') {
-    const g = guessFromFileName(el.files?.[0]?.name ?? '');
-    const set = (id, v) => { const f = document.getElementById(id); if (f && v && [...(f.options ?? [{ value: v }])].some((o) => o.value === v)) f.value = v; };
-    set('return-country', g.country); set('return-from', g.from); set('return-to', g.to);
+  else if (el.id === 'doc-files') {
+    const known = new Set((state.returns.data?.schedule ?? []).map((c) => c.country));
+    if ((state.returns.data?.schedule ?? []).filter((c) => EU27.includes(c.country)).length >= 2) known.add('EU');
+    for (const file of el.files ?? []) {
+      const g = guessFromFileName(file.name);
+      state.returns.pending.push({ file, name: file.name, size: file.size, kind: g.kind, country: known.has(g.country) ? g.country : '',
+        from: g.from, to: g.to, visible: kindVisibleByDefault(g.kind), error: '' });
+    }
+    el.value = ''; state.returns.notice = null; paintMain();
+  }
+  else if (el.dataset.pending !== undefined) {
+    const p = state.returns.pending[Number(el.dataset.pending)];
+    if (p) {
+      const f = el.dataset.field;
+      p[f] = f === 'visible' ? el.checked : el.value;
+      if (f === 'kind') { p.visible = kindVisibleByDefault(el.value); paintMain(); }
+    }
   }
   else if (el.id === 'period') {
     const range = periodRange(el.value);
@@ -521,6 +522,41 @@ root.addEventListener('click', async (ev) => {
     if (state.view !== 'returns') state.view = 'sales';
     render(); if (state.view === 'sales' && state.report.status !== 'ready') loadReport();
   }
+  else if (a === 'drop-pending') { state.returns.pending.splice(Number(el.dataset.index), 1); paintMain(); }
+  else if (a === 'clear-pending') { state.returns.pending = []; state.returns.notice = null; paintMain(); }
+  else if (a === 'upload-pending') {
+    const tenant = currentTenant(), r = state.returns;
+    if (r.busy) return;
+    let done = 0;
+    for (const p of r.pending) {
+      p.error = '';
+      if (p.kind === 'return' && (!p.country || !p.from || !p.to)) p.error = 'A filed return needs its country and period.';
+      else if ((p.from && !p.to) || (!p.from && p.to) || (p.from && p.to < p.from)) p.error = 'Check the period dates.';
+      else if (p.size > 10 * 1024 * 1024) p.error = 'Larger than 10 MB.';
+    }
+    if (r.pending.some((p) => p.error)) return returnsNotice('Fix the rows marked in red, then upload again.', true);
+    r.busy = true; returnsNotice(`Uploading ${r.pending.length} files…`);
+    for (const p of [...r.pending]) {
+      try {
+        const content = await new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+          reader.onerror = () => reject(new Error('The file could not be read.'));
+          reader.readAsDataURL(p.file);
+        });
+        const res = await api.admin.uploadReturn(tenant.id, { kind: p.kind, visible_to_client: p.visible, country: p.country || null,
+          period_from: p.from || null, period_to: p.to || null, filename: p.name, content });
+        r.data.returns = res.returns; r.pending.splice(r.pending.indexOf(p), 1); done++;
+      } catch (e) { p.error = e.message; }
+      paintMain();
+    }
+    r.busy = false;
+    returnsNotice(r.pending.length ? `Uploaded ${done}. ${r.pending.length} could not be uploaded, see the rows marked in red.` : `Uploaded ${done} ${done === 1 ? 'file' : 'files'}.`, r.pending.length > 0);
+  }
+  else if (a === 'toggle-share') {
+    try { const res = await api.admin.shareReturn(el.dataset.return, el.dataset.visible !== '1'); state.returns.data.returns = res.returns; returnsNotice(el.dataset.visible !== '1' ? 'Shared with the client.' : 'Now visible to the team only.'); }
+    catch (e) { returnsNotice(e.message, true); }
+  }
   else if (a === 'delete-return') {
     if (!confirmDelete()) return;
     try { const r = await api.admin.deleteReturn(el.dataset.return); state.returns.data.returns = r.returns; returnsNotice('Return deleted.'); }
@@ -540,7 +576,7 @@ root.addEventListener('click', async (ev) => {
     state.session = null; token++; state.login = freshLogin(); state.report = { status: 'idle', data: null, error: '' };
     state.admin = { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' };
     state.team = { status: 'idle', staff: [], me: null, notice: null, error: '' }; state.preview = false;
-    state.returns = { status: 'idle', data: null, error: '', notice: null, busy: false }; setScreen('login');
+    state.returns = { status: 'idle', data: null, error: '', notice: null, busy: false, pending: [] }; setScreen('login');
   } else if (a === 'add-country') {
     const code = document.getElementById(`add-country-${id}`).value;
     if (!code) return;
@@ -558,7 +594,7 @@ root.addEventListener('click', async (ev) => {
   } else if (a === 'save-tenant') {
     const d = admin.drafts[id];
     try {
-      const { tenant } = await api.admin.updateTenant(id, { name: d.name, shop_domain: d.shop_domain, countries: d.countries });
+      const { tenant } = await api.admin.updateTenant(id, { name: d.name, shop_domain: d.shop_domain, eu_scheme: d.eu_scheme || null, countries: d.countries });
       putTenant(tenant); notify(id, 'Saved.'); refreshSession();
     } catch (e) { notify(id, e.message, { error: true }); }
   } else if (a === 'reset-user') {
@@ -609,7 +645,7 @@ let pendingDelete = null;
 function confirmDelete() {
   const now = Date.now();
   if (pendingDelete && now - pendingDelete < 5000) { pendingDelete = null; return true; }
-  pendingDelete = now; returnsNotice('Click Delete again within 5 seconds to remove this return for good.', true);
+  pendingDelete = now; returnsNotice('Click Delete again within 5 seconds to remove this file for good.', true);
   return false;
 }
 

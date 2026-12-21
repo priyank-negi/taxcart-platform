@@ -32,7 +32,19 @@ MAX_RETURN_BYTES = 10 * 1024 * 1024
 # File types a filed return may be uploaded as, recognised by their first bytes.
 RETURN_TYPES = {".pdf": ("application/pdf", b"%PDF-"),
                 ".xlsx": ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", b"PK\x03\x04"),
-                ".csv": ("text/csv", None)}
+                ".xls": ("application/vnd.ms-excel", b"\xd0\xcf\x11\xe0"),
+                ".docx": ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", b"PK\x03\x04"),
+                ".doc": ("application/msword", b"\xd0\xcf\x11\xe0"),
+                ".msg": ("application/vnd.ms-outlook", b"\xd0\xcf\x11\xe0"),
+                ".zip": ("application/zip", b"PK\x03\x04"),
+                ".png": ("image/png", b"\x89PNG"),
+                ".jpg": ("image/jpeg", b"\xff\xd8\xff"),
+                ".jpeg": ("image/jpeg", b"\xff\xd8\xff"),
+                ".csv": ("text/csv", None),
+                ".txt": ("text/plain", None),
+                ".eml": ("message/rfc822", None)}
+# Kinds of file, and whether the client sees each by default.
+DOC_KINDS = {"return": True, "payment": True, "registration": True, "working": False, "correspondence": False, "other": False}
 RESET_MINUTES = 30            # how long an emailed reset link works
 INVITE_DAYS = 7               # how long a "set your password" link for a new login works
 RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
@@ -150,7 +162,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         row = None
         if UUID_RE.fullmatch(str(tenant_id)):
             row = conn.execute(
-                """SELECT t.id, t.name FROM tenants t
+                """SELECT t.id, t.name, t.eu_scheme FROM tenants t
                    WHERE t.id = %(t)s AND (%(staff)s OR EXISTS (
                      SELECT 1 FROM tenant_members m WHERE m.tenant_id = t.id AND m.user_id = %(u)s))""",
                 {"t": tenant_id, "u": user["id"], "staff": user["is_staff"]}).fetchone()
@@ -384,7 +396,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             configured = conn.execute(
                 "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency "
                 "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
-        base = {"tenant": {"id": str(row["id"]), "name": row["name"]}}
+        base = {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]}}
         if not source or not configured:
             # Not an error: the page explains that setup is not finished.
             return {**base, "status": "not_set_up",
@@ -418,12 +430,15 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             raise ApiError(e.status, "report_unavailable", str(e))
         return {"shop": source["ref"], "truncated": data.get("truncated", False), "orders": data["orders"]}
 
-    # ------------------------------------------------------------ filed returns
-    def return_rows(conn, tenant_id):
+    # ------------------------------------------------------------ filed returns and other documents
+    def return_rows(conn, tenant_id, staff):
+        # Clients see only what has been shared with them; staff see internal files as well.
         return conn.execute(
-            """SELECT id::text AS id, country, period_from, period_to, label, filename, content_type, size, uploaded_at
-               FROM tenant_returns WHERE tenant_id = %s ORDER BY period_to DESC, country, uploaded_at DESC""",
-            (tenant_id,)).fetchall()
+            """SELECT id::text AS id, kind, visible_to_client, country, period_from, period_to, label, filename,
+                      content_type, size, uploaded_at
+               FROM tenant_returns WHERE tenant_id = %s AND (%s OR visible_to_client)
+               ORDER BY period_to DESC NULLS LAST, country, uploaded_at DESC""",
+            (tenant_id, bool(staff))).fetchall()
 
     @app.get("/api/returns")
     def list_returns(tenant: str, user=Depends(current_user)):
@@ -432,24 +447,24 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             schedule = conn.execute(
                 "SELECT country, filing_currency, filing_frequency FROM tenant_countries "
                 "WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
-            return {"tenant": {"id": str(row["id"]), "name": row["name"]},
-                    "schedule": schedule, "returns": return_rows(conn, row["id"])}
+            return {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]},
+                    "schedule": schedule, "returns": return_rows(conn, row["id"], user["is_staff"])}
 
     @app.get("/api/returns/{return_id}/download")
     def download_return(return_id: str, user=Depends(current_user)):
         if not UUID_RE.fullmatch(return_id):
-            raise ApiError(404, "not_found", "We could not find that return.")
+            raise ApiError(404, "not_found", "We could not find that file.")
         with connect() as conn:
             row = conn.execute(
                 """SELECT r.filename, r.content_type, r.data, r.tenant_id FROM tenant_returns r
-                   WHERE r.id = %(r)s AND (%(staff)s OR EXISTS (
-                     SELECT 1 FROM tenant_members m WHERE m.tenant_id = r.tenant_id AND m.user_id = %(u)s))""",
+                   WHERE r.id = %(r)s AND (%(staff)s OR (r.visible_to_client AND EXISTS (
+                     SELECT 1 FROM tenant_members m WHERE m.tenant_id = r.tenant_id AND m.user_id = %(u)s)))""",
                 {"r": return_id, "u": user["id"], "staff": user["is_staff"]}).fetchone()
             if not row:
-                raise ApiError(404, "not_found", "We could not find that return.")
+                raise ApiError(404, "not_found", "We could not find that file.")
             audit(conn, user["id"], "return.downloaded", tenant=str(row["tenant_id"]), return_id=return_id)
         # Always a download, never shown inline. A plain name for old browsers, the real one encoded for the rest.
-        ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", row["filename"]) or "return"
+        ascii_name = re.sub(r"[^A-Za-z0-9._ -]", "_", row["filename"]) or "file"
         disposition = f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(row['filename'])}"
         return Response(bytes(row["data"]), media_type=row["content_type"], headers={"Content-Disposition": disposition})
 
@@ -457,20 +472,28 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
     async def upload_return(tenant_id: str, request: Request, user=Depends(staff_user)):
         tenant_id = valid_uuid(tenant_id)
         data = await body(request)
-        country = str(data.get("country", "")).strip().upper()
-        if not re.fullmatch(r"[A-Z]{2}", country):
-            raise ApiError(400, "bad_request", "Choose the country the return is for.")
-        try:
-            period_from = date.fromisoformat(str(data.get("period_from", "")))
-            period_to = date.fromisoformat(str(data.get("period_to", "")))
-        except ValueError:
-            raise ApiError(400, "bad_request", "Enter the first and last day of the return period.")
-        if period_to < period_from or (period_to - period_from).days > 400:
-            raise ApiError(400, "bad_request", "The return period must end after it starts and be a year or less.")
+        kind = str(data.get("kind") or "return").strip().lower()
+        if kind not in DOC_KINDS:
+            raise ApiError(400, "bad_request", "Choose what kind of file this is.")
+        visible = bool(data.get("visible_to_client", DOC_KINDS[kind]))
+        country = str(data.get("country") or "").strip().upper() or None
+        if country and not re.fullmatch(r"[A-Z]{2}", country):
+            raise ApiError(400, "bad_request", "Choose the country the file is for.")
+        period_from = period_to = None
+        if data.get("period_from") or data.get("period_to"):
+            try:
+                period_from = date.fromisoformat(str(data.get("period_from", "")))
+                period_to = date.fromisoformat(str(data.get("period_to", "")))
+            except ValueError:
+                raise ApiError(400, "bad_request", "Enter the first and last day of the period.")
+            if period_to < period_from or (period_to - period_from).days > 400:
+                raise ApiError(400, "bad_request", "The period must end after it starts and be a year or less.")
+        if kind == "return" and not (country and period_from):
+            raise ApiError(400, "bad_request", "A filed return needs its country and period.")
         filename = Path(str(data.get("filename", "")).replace("\\", "/")).name.strip()
         ext = Path(filename).suffix.lower()
         if not filename or len(filename) > 200 or ext not in RETURN_TYPES:
-            raise ApiError(400, "bad_request", "Upload the return as a PDF, Excel (.xlsx) or CSV file.")
+            raise ApiError(400, "bad_request", "That file type is not accepted. Use PDF, Excel, Word, CSV, an image, an email or a zip file.")
         try:
             content = base64.b64decode(str(data.get("content", "")), validate=True)
         except ValueError:
@@ -485,19 +508,34 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         label = str(data.get("label") or "").strip()[:120] or filename
         with connect() as conn:
             tenant_detail(conn, tenant_id)
-            # EU stands for the IOSS / OSS return, which covers the client's EU member states.
-            ok = conn.execute(
-                "SELECT 1 FROM tenant_countries WHERE tenant_id = %s AND (country = %s OR (%s = 'EU' AND country = ANY(%s))) LIMIT 1",
-                (tenant_id, country, country, list(EU27))).fetchone()
-            if not ok:
-                raise ApiError(400, "bad_request", "That country is not in this client's report. Add it under Clients first.")
+            if country:
+                # EU stands for the IOSS / OSS return, which covers the client's EU member states.
+                ok = conn.execute(
+                    "SELECT 1 FROM tenant_countries WHERE tenant_id = %s AND (country = %s OR (%s = 'EU' AND country = ANY(%s))) LIMIT 1",
+                    (tenant_id, country, country, list(EU27))).fetchone()
+                if not ok:
+                    raise ApiError(400, "bad_request", "That country is not in this client's report. Add it under Clients first.")
             new_id = conn.execute(
-                """INSERT INTO tenant_returns (tenant_id, country, period_from, period_to, label, filename, content_type, size, data, uploaded_by)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text AS id""",
-                (tenant_id, country, period_from, period_to, label, filename, content_type, len(content), content, user["id"])).fetchone()["id"]
-            audit(conn, user["id"], "return.uploaded", tenant=tenant_id, return_id=new_id, country=country,
-                  period_from=period_from.isoformat(), period_to=period_to.isoformat())
-            return {"id": new_id, "returns": return_rows(conn, tenant_id)}
+                """INSERT INTO tenant_returns (tenant_id, kind, visible_to_client, country, period_from, period_to, label,
+                                               filename, content_type, size, data, uploaded_by)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text AS id""",
+                (tenant_id, kind, visible, country, period_from, period_to, label, filename, content_type,
+                 len(content), content, user["id"])).fetchone()["id"]
+            audit(conn, user["id"], "return.uploaded", tenant=tenant_id, return_id=new_id, kind=kind, country=country,
+                  visible=visible, period_from=period_from and period_from.isoformat(), period_to=period_to and period_to.isoformat())
+            return {"id": new_id, "returns": return_rows(conn, tenant_id, True)}
+
+    @app.put("/api/admin/returns/{return_id}")
+    async def update_return(return_id: str, request: Request, user=Depends(staff_user)):
+        return_id = valid_uuid(return_id)
+        visible = bool((await body(request)).get("visible_to_client"))
+        with connect() as conn:
+            row = conn.execute("UPDATE tenant_returns SET visible_to_client = %s WHERE id = %s RETURNING tenant_id",
+                               (visible, return_id)).fetchone()
+            if not row:
+                raise ApiError(404, "not_found", "We could not find that file.")
+            audit(conn, user["id"], "return.shared" if visible else "return.unshared", tenant=str(row["tenant_id"]), return_id=return_id)
+            return {"returns": return_rows(conn, row["tenant_id"], True)}
 
     @app.delete("/api/admin/returns/{return_id}")
     def delete_return(return_id: str, user=Depends(staff_user)):
@@ -505,13 +543,13 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         with connect() as conn:
             row = conn.execute("DELETE FROM tenant_returns WHERE id = %s RETURNING tenant_id", (return_id,)).fetchone()
             if not row:
-                raise ApiError(404, "not_found", "We could not find that return.")
+                raise ApiError(404, "not_found", "We could not find that file.")
             audit(conn, user["id"], "return.deleted", tenant=str(row["tenant_id"]), return_id=return_id)
-            return {"returns": return_rows(conn, row["tenant_id"])}
+            return {"returns": return_rows(conn, row["tenant_id"], True)}
 
     # ------------------------------------------------------------ staff: clients
     def tenant_detail(conn, tenant_id):
-        t = conn.execute("SELECT id::text AS id, name FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+        t = conn.execute("SELECT id::text AS id, name, eu_scheme FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
         if not t:
             raise ApiError(404, "not_found", "We could not find that company.")
         source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (tenant_id,)).fetchone()
@@ -558,6 +596,11 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                 if not 1 <= len(name) <= 120:
                     raise ApiError(400, "bad_request", "Enter the company name.")
                 conn.execute("UPDATE tenants SET name = %s WHERE id = %s", (name, tenant_id))
+            if "eu_scheme" in data:
+                scheme = str(data["eu_scheme"] or "").strip().lower() or None
+                if scheme and scheme not in ("ioss", "oss", "both"):
+                    raise ApiError(400, "bad_request", "Choose IOSS, OSS or both for the EU scheme.")
+                conn.execute("UPDATE tenants SET eu_scheme = %s WHERE id = %s", (scheme, tenant_id))
             if "shop_domain" in data:
                 shop = str(data["shop_domain"] or "").strip().lower()
                 shop = re.sub(r"^https?://", "", shop).strip("/")

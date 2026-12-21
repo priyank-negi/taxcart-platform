@@ -96,6 +96,14 @@ ADDED_COLUMNS = [
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS vat_included_rate NUMERIC(5,2)",
     # How often the country's return is filed: monthly, two_monthly, quarterly, six_monthly, annual. NULL = not set.
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_frequency TEXT",
+    # Which EU scheme the client files under: ioss (monthly), oss (quarterly) or both. NULL = not set.
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS eu_scheme TEXT",
+    # Files kept per client: filed returns and anything else staff upload, shared with the client or internal.
+    "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'return'",
+    "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS visible_to_client BOOLEAN NOT NULL DEFAULT true",
+    "ALTER TABLE tenant_returns ALTER COLUMN country DROP NOT NULL",
+    "ALTER TABLE tenant_returns ALTER COLUMN period_from DROP NOT NULL",
+    "ALTER TABLE tenant_returns ALTER COLUMN period_to DROP NOT NULL",
 ]
 
 
