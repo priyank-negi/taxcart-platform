@@ -715,23 +715,27 @@ def test_filing_calendar_steps_and_due_list(portal):
     fs = staff.get(f"/api/filings?tenant={tid}").json()["filings"]
     first = next(f for f in fs if f["period_from"] == "2026-08-01")
     assert first["period_to"] == "2026-09-30" and first["deadline"] == "2026-11-07"
-    assert any(s["key"] == "data" for s in first["steps"])            # team-only step, staff see it
+    assert any(s["key"] == "to_vendor" for s in first["steps"])       # team-only step, staff see it
+    assert [s["due"] for s in first["steps"] if s["key"] in ("orders", "funds", "filed")] == ["2026-10-05", "2026-10-10", "2026-11-05"]
 
     owner = portal.client_login(staff, tid, "owner@acme.test")
     cf = next(f for f in owner.get(f"/api/filings?tenant={tid}").json()["filings"] if f["period_from"] == "2026-08-01")
-    assert all(s["client_sees"] for s in cf["steps"]) and not any(s["key"] == "data" for s in cf["steps"])
+    assert all(s["client_sees"] for s in cf["steps"]) and not any(s["key"] == "to_vendor" for s in cf["steps"])
     # The client approves their orders, but cannot mark our team's steps.
     ok = owner.post("/api/filings/step", json={"tenant": tid, "code": "GB", "period_from": "2026-08-01", "step": "orders"}, headers=H)
     assert ok.status_code == 200
     assert owner.post("/api/filings/step", json={"tenant": tid, "code": "GB", "period_from": "2026-08-01", "step": "filed"}, headers=H).status_code == 403
+    due = staff.get("/api/admin/filings/due").json()["filings"]
+    assert any(d["tenant"]["id"] == tid and d["period_from"] == "2026-08-01" for d in due)
     # Uploading the filed return completes the filing.
     staff.post(f"/api/admin/tenants/{tid}/returns", json={"country": "GB", "period_from": "2026-08-01", "period_to": "2026-09-30",
                "filename": "UK.pdf.pdf", "content": _b64.b64encode(PDF).decode()}, headers=H)
     f = next(f for f in staff.get(f"/api/filings?tenant={tid}").json()["filings"] if f["period_from"] == "2026-08-01")
-    assert f["status"] == "filed" and f["next"]["key"] == "paid"
+    assert f["status"] == "filed" and f["next"] is None
     assert staff.get(f"/api/returns?tenant={tid}").json()["returns"][0]["filename"] == "UK.pdf"
+    # Filed in full, it drops off the team's queue.
     due = staff.get("/api/admin/filings/due").json()["filings"]
-    assert any(d["tenant"]["id"] == tid for d in due)
+    assert not any(d["tenant"]["id"] == tid and d["period_from"] == "2026-08-01" for d in due)
     assert owner.get("/api/admin/filings/due").status_code == 403
 
 

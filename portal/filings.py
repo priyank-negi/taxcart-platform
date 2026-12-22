@@ -11,19 +11,49 @@ EU27 = {"AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE", "GR", 
         "LT", "LU", "MT", "NL", "PL", "PT", "RO", "SK", "SI", "ES", "SE"}
 MONTHS = {"monthly": 1, "two_monthly": 2, "quarterly": 3, "six_monthly": 6, "annual": 12}
 
-# Steps of every filing. who: the client or our team. client_sees: shown on the client's screen.
-# auto: done by itself when a file of that kind is uploaded for the period.
-STEPS = [
-    {"key": "orders", "label": "Review and approve the orders", "who": "client", "client_sees": True},
-    {"key": "data", "label": "Data pulled from the store and checked", "who": "team", "client_sees": False},
-    {"key": "calc_shared", "label": "Calculation shared", "who": "team", "client_sees": True, "auto": "calculation"},
-    {"key": "calc_approved", "label": "Approve the calculation", "who": "client", "client_sees": True},
-    {"key": "funds", "label": "Tax amount paid to us", "who": "client", "client_sees": True},
-    {"key": "filed", "label": "Return filed", "who": "team", "client_sees": True, "auto": "return"},
-    {"key": "paid", "label": "Payment to the tax office confirmed", "who": "team", "client_sees": True, "auto": "payment"},
+# The team's timeline for each kind of return, from the "Returns Timeline - Ops" sheet. Each step falls
+# on a day of a month counted from the period end (month 1 = the month after the period ends).
+# who: client or team. client_sees: shown on the client's screen (team-only steps may name vendors,
+# so their wording never reaches the client). auto: done by itself when a file of that kind is uploaded.
+def _vat(filed_month, tax="VAT"):
+    return [
+        {"key": "reports_shared", "label": "Sales reports shared for your review", "who": "team", "client_sees": True, "at": (1, 3)},
+        {"key": "orders", "label": "Review the reports and confirm, with any supporting invoices", "who": "client", "client_sees": True, "at": (1, 5)},
+        {"key": "to_vendor", "label": "Sales data and invoices sent to the tax preparation team for calculation", "who": "team", "client_sees": False, "at": (1, 5)},
+        {"key": "calc_shared", "label": f"Final {tax} calculation and payment amount shared", "who": "team", "client_sees": True, "at": (1, 7), "auto": "calculation"},
+        {"key": "funds", "label": f"Pay the {tax} and send us the payment receipt", "who": "client", "client_sees": True, "at": (1, 10), "auto": "payment"},
+        {"key": "instruct", "label": "Payment receipt passed on and filing instructed", "who": "team", "client_sees": False, "at": (1, 11)},
+        {"key": "followup", "label": "Filing confirmation and receipt requested", "who": "team", "client_sees": False, "at": (filed_month, 1)},
+        {"key": "filed", "label": "Filed return shared with you", "who": "team", "client_sees": True, "at": (filed_month, 5), "auto": "return"},
+    ]
+
+
+US_STEPS = [
+    {"key": "fetch", "label": "Gross sales, net sales and tax due fetched for each registered state", "who": "team", "client_sees": False, "at": (1, 2)},
+    {"key": "reports_shared", "label": "Sales reports and tax calculations shared for your review", "who": "team", "client_sees": True, "at": (1, 2), "auto": "calculation"},
+    {"key": "orders", "label": "Review the reports and confirm, or tell us what looks wrong", "who": "client", "client_sees": True, "at": (1, 4)},
+    {"key": "approved", "label": "Filings approved for submission", "who": "team", "client_sees": True, "at": (1, 5),
+     "note": "If there is no reply, we follow up and file on the data we have, as agreed in the filing authorisation."},
+    {"key": "filed", "label": "Filed returns and transaction files shared with you", "who": "team", "client_sees": True, "at": (1, 15), "auto": "return"},
 ]
+
+TEMPLATES = {
+    "IOSS": {"steps": _vat(2), "note": "Monthly returns and payments are due by the last day of the following month. Nil returns are also required."},
+    "OSS": {"steps": _vat(2), "note": "Quarterly returns are due on 30 April, 31 July, 31 October and 31 January. Payment is due by the same date."},
+    "GB": {"steps": _vat(2), "note": "UK VAT returns and payments are due one calendar month and seven days after the period ends."},
+    "NZ": {"steps": _vat(2, "GST"), "note": "NZ GST returns and payments are due on the 28th of the month after the period (15 January for periods ending 30 November, 7 May for periods ending 31 March). Nil returns are also required."},
+    "NL": {"steps": _vat(3), "note": "Dutch VAT returns and payments for foreign businesses are due by the last day of the second month after the period."},
+    "US": {"steps": US_STEPS, "note": "US sales tax deadlines depend on each state and the frequency it has set; monthly returns are commonly due on the 20th of the following month."},
+}
+DEFAULT_TEMPLATE = {"steps": _vat(2), "note": ""}
+STEPS = [s for t in TEMPLATES.values() for s in t["steps"]]
 STEP_KEYS = {s["key"] for s in STEPS}
 CLIENT_STEPS = {s["key"] for s in STEPS if s["who"] == "client"}
+
+
+def template(code, name):
+    return TEMPLATES.get(name if code == "EU" else code, DEFAULT_TEMPLATE)
+
 
 NAMES = {"GB": "UK VAT", "NZ": "NZ GST", "US": "US sales tax", "NL": "NL VAT", "DE": "DE VAT", "AU": "AU GST",
          "CA": "Canada GST/HST"}
@@ -54,6 +84,9 @@ def deadline(code, scheme, period_to):
         return nxt.replace(day=20)                     # most states; some differ
     if code == "DE":
         return nxt.replace(day=10)
+    if code == "NL":                                   # foreign businesses: end of the second month after
+        second = _add_months(nxt, 1)
+        return _month_end(second.year, second.month)
     return _month_end(nxt.year, nxt.month)             # IOSS, OSS, NL and most others: end of the next month
 
 
@@ -73,13 +106,11 @@ def periods(start, months, until):
     return out
 
 
-def step_dates(code, period_to, due):
-    """Our working target for each step, before the tax office's deadline."""
-    tenth = _add_months(period_to.replace(day=1), 1).replace(day=10)
-    orders = min(tenth, due - timedelta(days=10))
-    return {"orders": orders, "data": orders, "calc_shared": orders + timedelta(days=3),
-            "calc_approved": due - timedelta(days=7), "funds": due - timedelta(days=5),
-            "filed": due - timedelta(days=2), "paid": due}
+def step_date(period_to, at):
+    """The day `at` = (months after the period end, day of month) falls on."""
+    months, day = at
+    m = _add_months(period_to.replace(day=1), months)
+    return m.replace(day=min(day, calendar.monthrange(m.year, m.month)[1]))
 
 
 def obligations(countries, scheme):
@@ -114,15 +145,15 @@ def schedule(countries, scheme, done, docs, today=None, client=False):
         start = ob["since"] or _add_months(_end_of_period(today, ob["months"]).replace(day=1), -(2 * ob["months"] - 1))
         for p_from, p_to in periods(start, ob["months"], today):
             due = deadline(ob["code"], scheme, p_to)
-            targets = step_dates(ob["code"], p_to, due)
+            tpl = template(ob["code"], ob["name"])
             steps = []
-            for s in STEPS:
+            for s in tpl["steps"]:
                 if client and not s["client_sees"]:
                     continue
                 mark = done.get((ob["code"], p_from, s["key"]))
                 auto = s.get("auto") and (ob["code"], p_from, s["auto"]) in docs
                 steps.append({"key": s["key"], "label": s["label"], "who": s["who"], "client_sees": s["client_sees"],
-                              "due": targets[s["key"]].isoformat(), "done": bool(mark or auto),
+                              "due": step_date(p_to, s["at"]).isoformat(), "done": bool(mark or auto), "note": s.get("note"),
                               "done_at": mark[0].isoformat() if mark and mark[0] else None, "auto": bool(auto and not mark)})
             filed = any(s["key"] == "filed" and s["done"] for s in steps)
             if filed:                                  # a filed return settles every step before it
@@ -140,7 +171,7 @@ def schedule(countries, scheme, done, docs, today=None, client=False):
             else:
                 status = "due"
             filings.append({"code": ob["code"], "name": ob["name"], "period_from": p_from.isoformat(),
-                            "period_to": p_to.isoformat(), "deadline": due.isoformat(), "status": status,
+                            "period_to": p_to.isoformat(), "deadline": due.isoformat(), "deadline_note": tpl["note"], "status": status,
                             "next": open_steps[0] if open_steps and status != "open" else None, "steps": steps})
     filings.sort(key=lambda f: (f["period_to"], f["code"]), reverse=True)
     return filings

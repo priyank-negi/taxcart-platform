@@ -51,13 +51,13 @@ function stepper(f, tenantId, staff, isClientNext) {
     const tag = !s.client_sees ? '<span class="team-tag">Team only</span>' : '';
     const when = s.done ? (s.auto ? 'Done, file uploaded' : s.done_at ? `Done ${formatDate(s.done_at.slice(0, 10))}` : 'Done') : `By ${formatDate(s.due)}`;
     const action = !s.done && s.who === 'client' && !staff && isClientNext(s)
-      ? `<button class="btn-inline small-btn" data-action="tick-step" data-tenant="${esc(tenantId)}" data-code="${esc(f.code)}" data-period="${esc(f.period_from)}" data-step="${esc(s.key)}">${s.key === 'orders' ? 'Approve orders' : s.key === 'calc_approved' ? 'Approve' : 'Mark as done'}</button>`
+      ? `<button class="btn-inline small-btn" data-action="tick-step" data-tenant="${esc(tenantId)}" data-code="${esc(f.code)}" data-period="${esc(f.period_from)}" data-step="${esc(s.key)}">${s.key === 'orders' ? 'Confirm' : s.key === 'funds' ? 'I have paid' : 'Mark as done'}</button>`
       : '';
     const box = staff
       ? `<input type="checkbox" class="step-box" data-action="tick-step" data-tenant="${esc(tenantId)}" data-code="${esc(f.code)}" data-period="${esc(f.period_from)}" data-step="${esc(s.key)}" ${s.done ? 'checked' : ''} ${s.auto ? 'disabled title="Done because the file was uploaded"' : ''} aria-label="${esc(s.label)} done">`
       : `<span class="step-dot">${s.done ? '✓' : ''}</span>`;
     return `<li class="step ${s.done ? 'done' : ''}">${box}<div class="step-body"><div class="step-label">${esc(s.label)} ${tag}</div>
-      <div class="step-meta">${esc(whoText(s, staff))} · ${esc(when)}</div></div>${action}</li>`;
+      <div class="step-meta">${esc(whoText(s, staff))} · ${esc(when)}</div>${s.note && !s.done ? `<div class="step-note">${esc(s.note)}</div>` : ''}</div>${action}</li>`;
   }).join('')}</ol>`;
 }
 
@@ -68,7 +68,7 @@ function filingCard(f, scheme, tenantId, staff, open) {
       <span class="filing-title"><strong>${esc(returnName(f.code, scheme, f.name))}</strong> ${esc(periodLabel(f.period_from, f.period_to))}</span>
       <span class="filing-next muted">${esc(nextText)}</span>
       <span class="filing-due">Deadline ${esc(formatDate(f.deadline))}</span>${chip(f.status)}</summary>
-    ${stepper(f, tenantId, staff, (s) => next && next.key === s.key)}</details>`;
+    ${stepper(f, tenantId, staff, (s) => next && next.key === s.key)}${f.deadline_note ? `<div class="filing-note">${esc(f.deadline_note)}</div>` : ''}</details>`;
 }
 
 /** The Filings page: tabs per return, then each period's timeline. */
