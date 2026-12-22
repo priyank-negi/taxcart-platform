@@ -1,5 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
+import { filingsPage, dueStrip } from './filings.js';
 import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, kindVisibleByDefault, reviewCsv, ordersCsv, toggleFolded } from './format.js';
 
 const root = document.getElementById('app');
@@ -21,7 +22,8 @@ const state = {
   admin: { status: 'idle', tenants: [], drafts: {}, notice: null, error: '' },
   team: { status: 'idle', staff: [], me: null, notice: null, error: '' },
   preview: false, // staff seeing the report as the client's logins see it
-  returns: { status: 'idle', data: null, error: '', notice: null, busy: false, pending: [] },
+  returns: { status: 'idle', data: null, error: '', notice: null, busy: false, pending: [], tab: null, editing: null },
+  filings: { status: 'idle', data: null, due: null, error: '', tab: null, tenantId: null, focus: null },
 };
 let token = 0; // guards against an older response overwriting a newer screen
 const OPTIONS = countryOptions();
@@ -127,7 +129,7 @@ function renderShell() {
   const nav = (key, label, icon) => `<button class="nav-item ${state.view === key ? 'active' : ''}" data-action="nav" data-view="${key}">${icon}<span>${label}</span></button>`;
   return `<div class="shell">
     <aside class="sidebar">${brand()}${picker}
-      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${nav('returns', 'Returns', ICONS.flag)}${staffTools() ? nav('clients', 'Clients', ICONS.clients) + nav('team', 'Team', ICONS.shield) : ''}</nav>
+      <nav>${nav('sales', 'Sales &amp; tax', ICONS.sales)}${nav('filings', 'Filings', ICONS.flag)}${nav('returns', 'Returns', ICONS.store)}${staffTools() ? nav('clients', 'Clients', ICONS.clients) + nav('team', 'Team', ICONS.shield) : ''}</nav>
       <div class="sidebar-footer">
         <div class="viewer-company">${esc(staffTools() ? 'Taxcart staff' : tenant?.name ?? '')}</div><div class="viewer-label">${esc(state.preview ? 'Client view (preview)' : s.user.email)}</div>
         ${isStaff() && tenant ? `<button class="switch-btn ${state.preview ? 'on' : ''}" data-action="toggle-preview">${ICONS.globe}<span>${state.preview ? 'Back to staff view' : 'View as client'}</span></button>` : ''}
@@ -158,6 +160,7 @@ function renderMain() {
   if (state.view === 'clients') return renderClients();
   if (state.view === 'team') return renderTeam();
   if (state.view === 'returns') return renderReturns();
+  if (state.view === 'filings') return renderFilings();
   const tenant = currentTenant();
   if (!tenant) {
     return head('Sales &amp; tax', '') + emptyState(isStaff() ? 'No clients yet. Add your first client under Clients.' : 'No company is linked to this login yet. Please contact your Taxcart representative.');
@@ -171,7 +174,42 @@ function renderMain() {
     return `${top}<div class="loading" role="status" data-report>Loading…</div>`;
   }
   const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this report the way ${esc(tenant.name)}'s logins see it. Staff-only checks are hidden. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
-  return top + banner + salesTaxReport(r.data, { staff: staffTools() });
+  return top + banner + stripFor(tenant) + salesTaxReport(r.data, { staff: staffTools() });
+}
+
+const today = () => new Date().toISOString().slice(0, 10);
+const stripFor = (tenant) => (state.filings.tenantId === tenant.id && state.filings.data ? dueStrip(state.filings.data, today(), staffTools()) : '');
+
+function renderFilings() {
+  const tenant = currentTenant();
+  if (!tenant) return head('Filings', '') + emptyState('No company is linked to this login yet.');
+  const f = state.filings;
+  const top = head('Filings', `${tenant.name}: every return, its deadline and what happens before it.`);
+  if (f.status === 'error') return top + errorState(f.error);
+  if (f.status !== 'ready' || f.tenantId !== tenant.id) return `${top}<div class="loading" role="status">Loading…</div>`;
+  const note = f.notice ? `<div class="form-error spaced" role="status">${esc(f.notice)}</div>` : '';
+  f.notice = null;
+  return top + note + filingsPage(f.data, { staff: staffTools(), tab: f.tab, due: staffTools() ? f.due : null, today: today() });
+}
+
+async function loadFilings({ quiet = false } = {}) {
+  const tenant = currentTenant();
+  if (!tenant) return;
+  const f = state.filings;
+  if (!quiet) { f.status = 'loading'; paintMain(); }
+  try {
+    const [data, due] = await Promise.all([api.filings(tenant.id), isStaff() && state.view === 'filings' ? api.filingsDue() : Promise.resolve(f.due)]);
+    Object.assign(f, { status: 'ready', data, due, tenantId: tenant.id, error: '' });
+  } catch (e) {
+    if (state.screen !== 'app') return;
+    Object.assign(f, { status: 'error', error: e.message });
+  }
+  if (state.view === 'filings' || state.view === 'sales') paintMain();
+  if (f.focus && state.view === 'filings') {
+    const el = document.getElementById(`filing-${f.focus}`);
+    if (el) { el.open = true; el.scrollIntoView({ block: 'center' }); }
+    f.focus = null;
+  }
 }
 
 function renderReturns() {
@@ -182,7 +220,7 @@ function renderReturns() {
   if (r.status === 'error') return top + errorState(r.error);
   if (r.status !== 'ready') return `${top}<div class="loading" role="status">Loading…</div>`;
   const banner = state.preview ? `<div class="sync-note preview-note">You are seeing this page the way ${esc(tenant.name)}'s logins see it. <button class="btn-inline" data-action="toggle-preview">Back to staff view</button></div>` : '';
-  return top + banner + returnsPage(r.data, { staff: staffTools(), notice: r.notice, busy: r.busy, pending: r.pending });
+  return top + banner + returnsPage(r.data, { staff: staffTools(), notice: r.notice, busy: r.busy, pending: r.pending, tab: r.tab, editing: r.editing });
 }
 
 function renderTeam() {
@@ -305,7 +343,7 @@ function teamResult(r, text = '') {
 }
 const teamError = (e) => { state.team.notice = { text: e.message, error: true }; paintMain(); };
 
-const load = () => (state.view === 'clients' ? loadClients() : state.view === 'team' ? loadTeam() : state.view === 'returns' ? loadReturns() : state.view === 'sales' ? loadReport() : undefined);
+const load = () => (state.view === 'clients' ? loadClients() : state.view === 'team' ? loadTeam() : state.view === 'returns' ? loadReturns() : state.view === 'filings' ? loadFilings() : state.view === 'sales' ? (loadReport(), loadFilings({ quiet: true })) : undefined);
 
 /** Copy what is typed in a client card into its draft, so a repaint does not lose it. */
 function syncDraft(tenantId) {
@@ -464,6 +502,8 @@ root.addEventListener('change', (ev) => {
   if (el.id === 'tenant') {
     state.tenantId = el.value; state.returns.notice = null;
     if (state.view === 'returns') return loadReturns();
+    if (state.view === 'filings') return loadFilings();
+    loadFilings({ quiet: true });
     if (state.view !== 'sales') { state.view = 'sales'; render(); }
     loadReport();
   }
@@ -493,6 +533,13 @@ root.addEventListener('change', (ev) => {
   } else if (el.dataset.action === 'set-currency') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].filing_currency = el.value || null;
+  } else if (el.dataset.action === 'set-since') {
+    syncDraft(el.dataset.tenant);
+    const list = state.admin.drafts[el.dataset.tenant].countries, row = list[Number(el.dataset.index)];
+    const euRow = (c) => EU27.includes(c.country) && c.filing_currency === 'EUR';
+    // EU member states share one IOSS / OSS registration, so they share its start date.
+    (euRow(row) ? list.filter(euRow) : [row]).forEach((c) => { c.registered_from = el.value || null; });
+    if (euRow(row)) paintMain();
   } else if (el.dataset.action === 'set-regions') {
     syncDraft(el.dataset.tenant);
     state.admin.drafts[el.dataset.tenant].countries[Number(el.dataset.index)].registered_regions =
@@ -571,6 +618,34 @@ root.addEventListener('click', async (ev) => {
   else if (a === 'toggle-staff') {
     const disable = el.dataset.disabled !== '1';
     try { teamResult(await api.admin.setStaffDisabled(el.dataset.user, disable), disable ? 'Staff login disabled and signed out.' : 'Staff login enabled.'); } catch (e) { teamError(e); }
+  }
+  else if (a === 'tick-step') {
+    const done = el.type === 'checkbox' ? el.checked : true;
+    try {
+      const r = await api.tickStep({ tenant: el.dataset.tenant, code: el.dataset.code, period_from: el.dataset.period, step: el.dataset.step, done });
+      state.filings.data.filings = r.filings;
+      state.filings.focus = `${el.dataset.code}-${el.dataset.period}`;
+      paintMain();
+      const box = document.getElementById(`filing-${state.filings.focus}`); if (box) box.open = true;
+    } catch (e) { if (el.type === 'checkbox') el.checked = !done; state.filings.notice = e.message; paintMain(); }
+  }
+  else if (a === 'returns-tab') { state.returns.tab = el.dataset.code; state.returns.editing = null; paintMain(); }
+  else if (a === 'edit-doc') { state.returns.editing = el.dataset.return; paintMain(); }
+  else if (a === 'cancel-doc') { state.returns.editing = null; paintMain(); }
+  else if (a === 'save-doc') {
+    const box = el.closest('[data-edit]'); const payload = {};
+    box.querySelectorAll('[data-edit-field]').forEach((f) => { payload[f.dataset.editField] = f.value || null; });
+    try { const res = await api.admin.updateReturn(el.dataset.return, payload); state.returns.data.returns = res.returns; state.returns.editing = null; returnsNotice('Saved.'); }
+    catch (e) { returnsNotice(e.message, true); }
+  }
+  else if (a === 'filing-tab') { state.filings.tab = el.dataset.code; paintMain(); }
+  else if (a === 'open-filing') {
+    state.view = 'filings'; state.filings.tab = el.dataset.code; state.filings.focus = `${el.dataset.code}-${el.dataset.period}`;
+    render(); loadFilings();
+  }
+  else if (a === 'goto-filing') {
+    state.tenantId = el.dataset.tenant; state.filings.tab = el.dataset.code; state.filings.focus = `${el.dataset.code}-${el.dataset.period}`;
+    render(); loadFilings();
   }
   else if (a === 'toggle-card') { toggleFolded(el.dataset.card); paintMain(); }
   else if (a === 'fold-all' || a === 'unfold-all') {

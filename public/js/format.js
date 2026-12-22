@@ -90,8 +90,8 @@ export function periodRange(key, today = new Date()) {
 /* ---------------------------------------------------------------- shared pieces */
 export const emptyState = (text) => `<div class="empty-state">${esc(text)}</div>`;
 export const errorState = (message) => `<div class="error-state" role="alert"><p>${esc(message)}</p><button class="btn-inline" data-action="retry">Try again</button></div>`;
-const cardHead = (icon, title, sub, right = '') => `<div class="card-head"><div class="card-head-left"><div class="card-icon">${icon}</div><div><div class="card-title">${esc(title)}</div><div class="card-sub">${esc(sub)}</div></div></div>${right}</div>`;
-const td = (label, html, cls = '') => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ''}>${html}</td>`;
+export const cardHead = (icon, title, sub, right = '') => `<div class="card-head"><div class="card-head-left"><div class="card-icon">${icon}</div><div><div class="card-title">${esc(title)}</div><div class="card-sub">${esc(sub)}</div></div></div>${right}</div>`;
+export const td = (label, html, cls = '') => `<td data-label="${esc(label)}"${cls ? ` class="${cls}"` : ''}>${html}</td>`;
 
 /* ---------------------------------------------------------------- sales and tax report */
 const marketplaceRow = (amount, currency) => (Number(amount) > 0 ? `<tr class="sub-row">
@@ -424,6 +424,7 @@ export function clientCard(t, draft, options, notice) {
         <option value="" ${c.filing_currency ? '' : 'selected'}>Store currency</option>${currencyOptions().map((code) => `<option value="${esc(code)}" ${c.filing_currency === code ? 'selected' : ''}>${esc(code)}</option>`).join('')}</select></label>
       <label class="check">Returns <select class="filter-select small-select" data-action="set-frequency" data-tenant="${id}" data-index="${i}" aria-label="How often the return for ${esc(countryName(c.country))} is filed">
         <option value="" ${c.filing_frequency ? '' : 'selected'}>Not set</option>${FREQUENCIES.map(([k, label]) => `<option value="${k}" ${c.filing_frequency === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+      <label class="check" title="The date this registration takes effect. The first return period starts here.">Registered from <input class="filter-select" type="date" data-action="set-since" data-tenant="${id}" data-index="${i}" value="${esc(c.registered_from ?? '')}" aria-label="${esc(countryName(c.country))} registered from"></label>
       ${c.split_by_region ? `<label class="check" title="Only these states are listed one by one in the report; sales elsewhere are added up in one row. Leave empty to list every state.">Registered in <input class="filter-select regions-input" type="text" maxlength="400" placeholder="all states, or e.g. CA, NY, TX" data-action="set-regions" data-tenant="${id}" data-index="${i}" value="${esc((c.registered_regions ?? []).join(', '))}" aria-label="States ${esc(countryName(c.country))} is registered in"></label>` : ''}
       <label class="check" title="Use when the client's prices include VAT but Shopify charges none. VAT is then worked out of the price on orders with no tax.">Prices include VAT <input class="filter-select small-select rate-input" type="text" inputmode="decimal" maxlength="6" placeholder="no" data-action="set-included" data-tenant="${id}" data-index="${i}" value="${esc(c.vat_included_rate ? String(Number(c.vat_included_rate)) : '')}" aria-label="VAT rate included in prices for ${esc(countryName(c.country))}, in percent"> %</label>
       <button class="link-btn" data-action="remove-country" data-tenant="${id}" data-index="${i}">Remove</button></div>`).join('');
@@ -475,7 +476,7 @@ export function returnCountries(schedule, scheme = null) {
   return out;
 }
 
-export const DOC_KINDS = [['return', 'Filed return', true], ['payment', 'Payment confirmation', true], ['registration', 'Registration document', true],
+export const DOC_KINDS = [['return', 'Filed return', true], ['payment', 'Payment confirmation', true], ['calculation', 'Calculation for approval', true], ['registration', 'Registration document', true],
   ['working', 'Working papers', false], ['correspondence', 'Correspondence', false], ['other', 'Other', false]];
 const kindLabel = (k) => DOC_KINDS.find(([key]) => key === k)?.[1] ?? 'Other';
 export const kindVisibleByDefault = (k) => DOC_KINDS.find(([key]) => key === k)?.[2] ?? false;
@@ -486,7 +487,8 @@ export function guessFromFileName(name) {
   const ext = (/\.([a-z0-9]+)$/i.exec(name)?.[1] ?? '').toLowerCase();
   const pad = (v) => String(v).padStart(2, '0');
   const monthEnd = (y, m) => `${y}-${pad(m)}-${pad(new Date(Date.UTC(y, m, 0)).getUTCDate())}`;
-  let kind = ['xlsx', 'xls', 'csv'].includes(ext) || /working/i.test(n) ? 'working'
+  let kind = /calculation|\bcalc\b/i.test(n) ? 'calculation'
+    : ['xlsx', 'xls', 'csv'].includes(ext) || /working/i.test(n) ? 'working'
     : ['eml', 'msg'].includes(ext) ? 'correspondence'
       : /payment|receipt|remittance/i.test(n) ? 'payment'
         : /certificate|registration|confirmation of reg/i.test(n) ? 'registration'
@@ -525,37 +527,63 @@ function uploadCard(countries, pending, busy, notice) {
     ${table}${msg}</section>`;
 }
 
-export function returnsPage(data, { staff = false, notice = null, busy = false, pending = [] } = {}) {
+export function returnsPage(data, { staff = false, notice = null, busy = false, pending = [], tab = null, editing = null } = {}) {
   const scheme = data.tenant?.eu_scheme;
   const countries = returnCountries(data.schedule, scheme);
-  const returns = data.returns.filter((r) => r.kind === 'return' && (staff || r.visible_to_client));
-  const others = data.returns.filter((r) => r.kind !== 'return' && (staff || r.visible_to_client));
+  const visible = data.returns.filter((r) => staff || r.visible_to_client);
+  const returns = visible.filter((r) => r.kind === 'return');
   const lastFiled = (code) => returns.find((r) => r.country === code);
   const schedule = countries.length
-    ? `<div class="table-card"><table class="data"><thead><tr><th>Country</th><th>How often</th><th>Filed in</th><th>Latest return here</th></tr></thead><tbody>${countries.map((c) => {
+    ? `<div class="table-card"><table class="data"><thead><tr><th>Country</th><th>How often</th><th>Filed in</th><th>Last return filed</th></tr></thead><tbody>${countries.map((c) => {
       const last = lastFiled(c.code);
-      return `<tr>${td('Country', `<strong>${esc(c.name)}</strong>`)}${td('How often', c.frequency ? esc(c.frequency) : '<span class="muted">Not set yet</span>')}${td('Filed in', esc(c.currency ?? 'Store currency'))}${td('Latest return here', last ? esc(periodText(last.period_from, last.period_to)) : '<span class="muted">None yet</span>')}</tr>`;
+      return `<tr>${td('Country', `<strong>${esc(c.name)}</strong>`)}${td('How often', c.frequency ? esc(c.frequency) : '<span class="muted">Not set yet</span>')}${td('Filed in', esc(c.currency ?? 'Store currency'))}${td('Last return filed', last ? `${esc(periodText(last.period_from, last.period_to))}` : '<span class="muted">None yet</span>')}</tr>`;
     }).join('')}</tbody></table></div>`
     : '<div class="card-body-note">No countries have been set up yet.</div>';
-  const scheduleCard = `<section class="card list-card">${cardHead(ICONS.flag, 'Filing schedule', 'How often we file each return for you')}${schedule}</section>`;
+  const scheduleCard = `<section class="card list-card">${cardHead(ICONS.flag, 'Filing schedule', 'How often each return is filed, and the most recent one on this page')}${schedule}</section>`;
 
-  const share = (r) => (staff ? ` <span class="status-chip ${r.visible_to_client ? 'registered' : 'approaching'}">${r.visible_to_client ? 'Shared' : 'Team only'}</span>` : '');
-  const actions = (r) => `<a class="btn-inline" href="/api/returns/${esc(r.id)}/download" download>Download</a>${staff
-    ? ` <button class="link-btn" data-action="toggle-share" data-return="${esc(r.id)}" data-visible="${r.visible_to_client ? '1' : '0'}">${r.visible_to_client ? 'Make team only' : 'Share with client'}</button> <button class="link-btn danger" data-action="delete-return" data-return="${esc(r.id)}">Delete</button>`
-    : ''}`;
-  const period = (r) => (r.period_from ? esc(periodText(r.period_from, r.period_to)) : '<span class="muted">None</span>');
-  const returnRows = returns.map((r) => `<tr>${td('Return', `<strong>${esc(returnCountryName(r.country, scheme))}</strong>${share(r)}`)}${td('Period', period(r))}${td('File', `${esc(r.filename)} <span class="muted">${esc(fileSize(r.size))}</span>`)}${td('', actions(r), 'right')}</tr>`).join('');
-  const returnsCard = `<section class="card list-card">${cardHead(ICONS.sales, 'Filed returns', 'Copies of each return as lodged, newest first')}${returnRows
-    ? `<div class="table-card"><table class="data"><thead><tr><th>Return</th><th>Period</th><th>File</th><th class="right"></th></tr></thead><tbody>${returnRows}</tbody></table></div>`
-    : `<div class="card-body-note">${staff ? 'No returns uploaded for this client yet.' : 'Your filed returns will appear here once they are lodged.'}</div>`}</section>`;
-
-  const otherRows = others.map((r) => `<tr>${td('Document', `<strong>${esc(kindLabel(r.kind))}</strong>${share(r)}`)}${td('Country', r.country ? esc(returnCountryName(r.country, scheme)) : '<span class="muted">None</span>')}${td('Period', period(r))}${td('File', `${esc(r.filename)} <span class="muted">${esc(fileSize(r.size))}</span>`)}${td('', actions(r), 'right')}</tr>`).join('');
-  const othersCard = otherRows || staff
-    ? `<section class="card list-card">${cardHead(ICONS.clients, staff ? 'Other files' : 'Other documents', staff ? 'Working papers, payments, registrations and emails. "Team only" files are never shown to the client.' : 'Payment confirmations and registration documents')}${otherRows
-      ? `<div class="table-card"><table class="data"><thead><tr><th>Document</th><th>Country</th><th>Period</th><th>File</th><th class="right"></th></tr></thead><tbody>${otherRows}</tbody></table></div>`
-      : '<div class="card-body-note">Nothing here yet.</div>'}</section>`
-    : '';
-  return scheduleCard + (staff ? uploadCard(countries, pending, busy, notice) : '') + returnsCard + othersCard;
+  // One tab per return, then the periods newest first, each with its documents.
+  const codeOf = (r) => r.country || '';
+  const codes = [...countries.map((c) => c.code).filter((c) => visible.some((r) => codeOf(r) === c)),
+    ...[...new Set(visible.map(codeOf))].filter((c) => c && !countries.some((x) => x.code === c))];
+  if (visible.some((r) => !r.country)) codes.push('');
+  const current = codes.includes(tab) ? tab : codes[0];
+  const tabName = (c) => (c === '' ? 'General' : countries.find((x) => x.code === c)?.name ?? returnCountryName(c, scheme));
+  const tabs = codes.length > 1 ? `<div class="tabs" role="tablist">${codes.map((c) => `<button role="tab" class="tab ${c === current ? 'active' : ''}" aria-selected="${c === current}" data-action="returns-tab" data-code="${esc(c)}">${esc(tabName(c))}</button>`).join('')}</div>` : '';
+  const inTab = visible.filter((r) => codeOf(r) === current);
+  const groups = new Map();
+  for (const r of inTab) {
+    const key = r.period_from ? `${r.period_from}|${r.period_to}` : '';
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(r);
+  }
+  const order = [...groups.keys()].sort((a, b) => (b || '0').localeCompare(a || '0'));
+  const opt = (list, value) => list.map(([k, label]) => `<option value="${esc(k)}" ${k === value ? 'selected' : ''}>${esc(label)}</option>`).join('');
+  const docLine = (r) => {
+    if (staff && editing === r.id) {
+      return `<div class="doc-line editing" data-edit="${esc(r.id)}">
+        <select class="filter-select" data-edit-field="kind" aria-label="Type">${opt(DOC_KINDS, r.kind)}</select>
+        <select class="filter-select" data-edit-field="country" aria-label="Country">${opt([['', 'No country'], ...countries.map((c) => [c.code, c.name])], r.country ?? '')}</select>
+        <input class="filter-select" type="date" data-edit-field="period_from" value="${esc(r.period_from ?? '')}" aria-label="Period start">
+        <input class="filter-select" type="date" data-edit-field="period_to" value="${esc(r.period_to ?? '')}" aria-label="Period end">
+        <input class="filter-select doc-name-input" type="text" data-edit-field="filename" value="${esc(r.filename)}" aria-label="File name">
+        <button class="btn-inline" data-action="save-doc" data-return="${esc(r.id)}">Save</button><button class="link-btn" data-action="cancel-doc">Cancel</button></div>`;
+    }
+    const share = staff ? ` <span class="status-chip ${r.visible_to_client ? 'registered' : 'approaching'}">${r.visible_to_client ? 'Shared' : 'Team only'}</span>` : '';
+    const tools = staff ? ` <button class="link-btn" data-action="edit-doc" data-return="${esc(r.id)}">Edit</button>
+      <button class="link-btn" data-action="toggle-share" data-return="${esc(r.id)}" data-visible="${r.visible_to_client ? '1' : '0'}">${r.visible_to_client ? 'Make team only' : 'Share'}</button>
+      <button class="link-btn danger" data-action="delete-return" data-return="${esc(r.id)}">Delete</button>` : '';
+    return `<div class="doc-line"><a class="doc-link" href="/api/returns/${esc(r.id)}/download" download><strong>${esc(kindLabel(r.kind))}</strong> <span class="muted">${esc(r.filename)} · ${esc(fileSize(r.size))}</span></a>${share}${tools}</div>`;
+  };
+  const kindOrder = Object.fromEntries(DOC_KINDS.map(([k], i) => [k, i]));
+  const rows = order.map((key) => {
+    const [from, to] = key.split('|');
+    const docs = groups.get(key).sort((a, b) => (kindOrder[a.kind] ?? 9) - (kindOrder[b.kind] ?? 9));
+    return `<tr>${td('Period', key ? `<strong>${esc(periodText(from, to))}</strong>` : '<strong>No period</strong>')}${td('Documents', docs.map(docLine).join(''))}</tr>`;
+  }).join('');
+  const listCard = `<section class="card list-card">${cardHead(ICONS.sales, 'Returns and documents', staff ? 'Pick a return, then the period. "Team only" files are never shown to the client.' : 'Pick a return, then download the period you need')}
+    ${tabs}${rows ? `<div class="table-card"><table class="data doc-table"><thead><tr><th>Period</th><th>Documents</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<div class="card-body-note">${staff ? 'No files uploaded for this client yet.' : 'Your filed returns will appear here once they are lodged.'}</div>`}</section>`;
+  return scheduleCard + (staff ? uploadCard(countries, pending, busy, notice) : '') + listCard;
 }
 
 /* ---------------------------------------------------------------- staff review: order by order */

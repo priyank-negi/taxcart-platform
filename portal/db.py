@@ -100,6 +100,17 @@ ADDED_COLUMNS = [
     "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS eu_scheme TEXT",
     # States or regions the client is registered in (e.g. US states), shown one by one in the report.
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS registered_regions TEXT[]",
+    # The date the client's registration takes effect: the first return period starts here.
+    "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS registered_from DATE",
+    # Steps of each filing that someone has marked done (filings themselves are worked out).
+    """CREATE TABLE IF NOT EXISTS filing_steps (
+      tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      code TEXT NOT NULL,
+      period_from DATE NOT NULL,
+      step TEXT NOT NULL,
+      done_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      done_by UUID,
+      PRIMARY KEY (tenant_id, code, period_from, step))""",
     # Files kept per client: filed returns and anything else staff upload, shared with the client or internal.
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'return'",
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS visible_to_client BOOLEAN NOT NULL DEFAULT true",

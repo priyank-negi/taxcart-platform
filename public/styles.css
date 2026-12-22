@@ -434,3 +434,58 @@ a.btn-inline { text-decoration: none; display: inline-block; }
 .small{font-size:11.5px;margin-top:2px}
 .regions-input{width:210px}
 .toolbar.period{flex-wrap:wrap}
+
+/* Use the width of wide screens */
+.main{max-width:1600px;margin:0 auto;width:100%}
+
+/* Returns in progress strip */
+.due-strip{background:var(--surface,#fff);border:1px solid var(--line);border-radius:14px;padding:14px 18px;margin-bottom:18px}
+.due-strip.quiet{display:flex;align-items:center;gap:10px;color:var(--ink-soft);font-size:13px}
+.due-strip svg{width:16px;height:16px;flex:none}
+.due-title{display:flex;align-items:center;gap:8px;font-weight:700;font-size:13.5px;margin-bottom:10px}
+.due-title .link-btn{margin-left:auto}
+.due-items{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+.due-item{display:flex;flex-direction:column;gap:3px;text-align:left;background:var(--canvas);border:1px solid var(--line);border-radius:10px;padding:10px 12px;font:inherit;cursor:pointer}
+.due-item:hover{border-color:var(--indigo,#3b2fc9)}
+.due-item.overdue{border-left:3px solid var(--rust)}
+.due-item.due{border-left:3px solid var(--amber)}
+.due-name{font-weight:700;font-size:13px}
+.due-next{font-size:12.5px;color:var(--ink-soft)}
+
+/* Tabs */
+.tabs{display:flex;gap:6px;flex-wrap:wrap;padding:12px 22px;border-bottom:1px solid var(--line)}
+.tab{background:none;border:1px solid var(--line);border-radius:999px;padding:6px 14px;font:inherit;font-size:13px;cursor:pointer;color:var(--ink-soft)}
+.tab.active{background:var(--ink);border-color:var(--ink);color:#fff}
+.tab-count{display:inline-block;min-width:18px;padding:0 5px;border-radius:9px;background:var(--amber-soft);color:var(--amber);font-size:11px;font-weight:700;margin-left:4px}
+
+/* Filing timelines */
+.filings{padding:8px 22px 18px}
+.filing{border:1px solid var(--line);border-radius:12px;margin-top:10px;background:#fff}
+.filing summary{display:flex;align-items:center;gap:14px;flex-wrap:wrap;padding:12px 16px;cursor:pointer;list-style:none}
+.filing summary::-webkit-details-marker{display:none}
+.filing-title{min-width:220px}
+.filing-next{flex:1;font-size:12.5px}
+.filing-due{font-size:12.5px;color:var(--ink-soft);white-space:nowrap}
+.filing-group-label{margin:18px 0 4px;font-size:12px;font-weight:700;color:var(--ink-faint);text-transform:uppercase;letter-spacing:.04em}
+.stepper{list-style:none;margin:0;padding:4px 16px 14px;border-top:1px solid var(--line)}
+.step{display:flex;align-items:center;gap:12px;padding:9px 0;border-bottom:1px dashed var(--line)}
+.step:last-child{border-bottom:0}
+.step-dot{width:20px;height:20px;border-radius:50%;border:2px solid var(--line);display:inline-flex;align-items:center;justify-content:center;font-size:12px;flex:none}
+.step.done .step-dot{background:var(--indigo-soft);border-color:var(--indigo-soft);color:var(--indigo-deep)}
+.step-box{width:18px;height:18px;flex:none}
+.step-body{flex:1}
+.step-label{font-size:13.5px;font-weight:600}
+.step.done .step-label{color:var(--ink-soft)}
+.step-meta{font-size:12px;color:var(--ink-faint);margin-top:2px}
+.team-tag{display:inline-block;margin-left:6px;font-size:10.5px;font-weight:700;padding:1px 6px;border-radius:5px;background:var(--canvas);color:var(--ink-faint);vertical-align:1px}
+.small-btn{padding:5px 10px;font-size:12.5px}
+.click-row{cursor:pointer}
+.click-row:hover td{background:var(--canvas)}
+
+/* Documents by period */
+.doc-table td{vertical-align:top}
+.doc-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:3px 0}
+.doc-link{color:inherit;text-decoration:none}
+.doc-link:hover strong{text-decoration:underline}
+.doc-line.editing{gap:6px}
+.doc-name-input{width:260px}

@@ -61,6 +61,9 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
     session: () => call('/api/session'),
     salesTax: ({ tenant, from, to }) => call(`/api/reports/sales-tax?${qs({ tenant, date_from: from, date_to: to })}`),
     orders: ({ tenant, from, to }) => call(`/api/reports/orders?${qs({ tenant, date_from: from, date_to: to })}`),
+    filings: (tenant) => call(`/api/filings?${qs({ tenant })}`),
+    filingsDue: () => call('/api/admin/filings/due'),
+    tickStep: (payload) => send('POST', '/api/filings/step', payload),
     returns: (tenant) => call(`/api/returns?${qs({ tenant })}`),
     admin: {
       tenants: () => call('/api/admin/tenants'),
@@ -76,6 +79,7 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
       setStaffDisabled: (staffId, disabled) => send('PUT', `/api/admin/staff/${enc(staffId)}`, { disabled }),
       resetStaff: (staffId) => send('POST', `/api/admin/staff/${enc(staffId)}/reset-password`),
       uploadReturn: (id, payload) => send('POST', `/api/admin/tenants/${enc(id)}/returns`, payload),
+      updateReturn: (returnId, payload) => send('PUT', `/api/admin/returns/${enc(returnId)}`, payload),
       shareReturn: (returnId, visible) => send('PUT', `/api/admin/returns/${enc(returnId)}`, { visible_to_client: visible }),
       deleteReturn: (returnId) => send('DELETE', `/api/admin/returns/${enc(returnId)}`),
     },

@@ -219,8 +219,8 @@ def test_staff_sets_up_a_client(portal):
     tid = make_tenant(staff)
     t = staff.get("/api/admin/tenants").json()["tenants"][0]
     assert t["id"] == tid and t["shop_domain"] == "shop-a.myshopify.com"
-    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None, "filing_frequency": None, "registered_regions": None},
-                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None, "filing_frequency": None, "registered_regions": None}]
+    assert t["countries"] == [{"country": "US", "split_by_region": True, "filing_currency": None, "vat_included_rate": None, "filing_frequency": None, "registered_regions": None, "registered_from": None},
+                              {"country": "GB", "split_by_region": False, "filing_currency": "GBP", "vat_included_rate": None, "filing_frequency": None, "registered_regions": None, "registered_from": None}]
     added = staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "Owner@Acme.test"}, headers=H).json()
     assert added["email"] == "owner@acme.test" and len(added["temporary_password"]) >= 12
     assert [u["email"] for u in added["tenant"]["users"]] == ["owner@acme.test"]
@@ -412,7 +412,7 @@ def test_vat_included_rate_is_saved_and_sent_to_the_engine(portal):
     r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
         {"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21%"}]})
     assert r.status_code == 200, r.text
-    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00", "filing_frequency": None, "registered_regions": None}]
+    assert r.json()["tenant"]["countries"] == [{"country": "NL", "split_by_region": False, "filing_currency": "EUR", "vat_included_rate": "21.00", "filing_frequency": None, "registered_regions": None, "registered_from": None}]
     assert staff.get(f"/api/reports/sales-tax?tenant={tid}&date_from=2026-10-01&date_to=2026-10-31", headers=H).status_code == 200
     assert portal.included_calls[-1] == {"NL": "21.00"}
 
@@ -704,3 +704,43 @@ def test_registered_states_and_removing_staff(portal):
     assert r.status_code == 200 and all(u["email"] != "harry@taxcart.test" for u in r.json()["staff"])
     users = staff.get("/api/admin/tenants", headers=H).json()["tenants"]
     assert any(u["email"] == "harry@taxcart.test" for t in users for u in t["users"])
+
+
+def test_filing_calendar_steps_and_due_list(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff, countries=(("GB", False, "GBP"),))
+    r = staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "GB", "filing_currency": "GBP", "filing_frequency": "quarterly", "registered_from": "2026-08-01"}]})
+    assert r.status_code == 200 and r.json()["tenant"]["countries"][0]["registered_from"] == "2026-08-01"
+    fs = staff.get(f"/api/filings?tenant={tid}").json()["filings"]
+    first = next(f for f in fs if f["period_from"] == "2026-08-01")
+    assert first["period_to"] == "2026-09-30" and first["deadline"] == "2026-11-07"
+    assert any(s["key"] == "data" for s in first["steps"])            # team-only step, staff see it
+
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    cf = next(f for f in owner.get(f"/api/filings?tenant={tid}").json()["filings"] if f["period_from"] == "2026-08-01")
+    assert all(s["client_sees"] for s in cf["steps"]) and not any(s["key"] == "data" for s in cf["steps"])
+    # The client approves their orders, but cannot mark our team's steps.
+    ok = owner.post("/api/filings/step", json={"tenant": tid, "code": "GB", "period_from": "2026-08-01", "step": "orders"}, headers=H)
+    assert ok.status_code == 200
+    assert owner.post("/api/filings/step", json={"tenant": tid, "code": "GB", "period_from": "2026-08-01", "step": "filed"}, headers=H).status_code == 403
+    # Uploading the filed return completes the filing.
+    staff.post(f"/api/admin/tenants/{tid}/returns", json={"country": "GB", "period_from": "2026-08-01", "period_to": "2026-09-30",
+               "filename": "UK.pdf.pdf", "content": _b64.b64encode(PDF).decode()}, headers=H)
+    f = next(f for f in staff.get(f"/api/filings?tenant={tid}").json()["filings"] if f["period_from"] == "2026-08-01")
+    assert f["status"] == "filed" and f["next"]["key"] == "paid"
+    assert staff.get(f"/api/returns?tenant={tid}").json()["returns"][0]["filename"] == "UK.pdf"
+    due = staff.get("/api/admin/filings/due").json()["filings"]
+    assert any(d["tenant"]["id"] == tid for d in due)
+    assert owner.get("/api/admin/filings/due").status_code == 403
+
+
+def test_staff_can_correct_a_file(portal):
+    staff = portal.staff()
+    tid = make_tenant(staff, countries=(("NZ", False, "NZD"),))
+    r = staff.post(f"/api/admin/tenants/{tid}/returns", json={"country": "NZ", "period_from": "2026-06-01", "period_to": "2026-09-30",
+                   "filename": "NZ.pdf", "content": _b64.b64encode(PDF).decode()}, headers=H).json()
+    r = staff.put(f"/api/admin/returns/{r['id']}", json={"period_from": "2026-07-01", "period_to": "2026-09-30", "filename": "NZ Q3.pdf.pdf"}, headers=H)
+    assert r.status_code == 200
+    row = r.json()["returns"][0]
+    assert row["period_from"] == "2026-07-01" and row["filename"] == "NZ Q3.pdf"

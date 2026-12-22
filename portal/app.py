@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import UniqueViolation
 
-from . import config, db, engine, mailer, security
+from . import config, db, engine, filings, mailer, security
 
 logger = logging.getLogger("portal")
 COOKIE = "tc_session"
@@ -44,7 +44,7 @@ RETURN_TYPES = {".pdf": ("application/pdf", b"%PDF-"),
                 ".txt": ("text/plain", None),
                 ".eml": ("message/rfc822", None)}
 # Kinds of file, and whether the client sees each by default.
-DOC_KINDS = {"return": True, "payment": True, "registration": True, "working": False, "correspondence": False, "other": False}
+DOC_KINDS = {"return": True, "payment": True, "calculation": True, "registration": True, "working": False, "correspondence": False, "other": False}
 RESET_MINUTES = 30            # how long an emailed reset link works
 INVITE_DAYS = 7               # how long a "set your password" link for a new login works
 RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
@@ -394,7 +394,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'",
                                   (row["id"],)).fetchone()
             configured = conn.execute(
-                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions "
+                "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions, registered_from "
                 "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country", (row["id"],)).fetchall()
         base = {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]}}
         if not source or not configured:
@@ -430,7 +430,73 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             raise ApiError(e.status, "report_unavailable", str(e))
         return {"shop": source["ref"], "truncated": data.get("truncated", False), "orders": data["orders"]}
 
+    # ------------------------------------------------------------ filing calendar
+    def filing_schedule(conn, tenant_id, scheme, client):
+        countries = conn.execute(
+            "SELECT country, filing_currency, filing_frequency, registered_from FROM tenant_countries WHERE tenant_id = %s",
+            (tenant_id,)).fetchall()
+        done = {(r["code"], r["period_from"], r["step"]): (r["done_at"], r["done_by"]) for r in conn.execute(
+            "SELECT code, period_from, step, done_at, done_by FROM filing_steps WHERE tenant_id = %s", (tenant_id,))}
+        docs = {(r["country"], r["period_from"], r["kind"]) for r in conn.execute(
+            "SELECT DISTINCT country, period_from, kind FROM tenant_returns WHERE tenant_id = %s AND period_from IS NOT NULL "
+            "AND kind IN ('return', 'payment', 'calculation') AND (%s OR visible_to_client)", (tenant_id, not client))}
+        return filings.schedule(countries, scheme, done, docs, today=datetime.now(timezone.utc).date(), client=client)
+
+    @app.get("/api/filings")
+    def list_filings(tenant: str, user=Depends(current_user)):
+        with connect() as conn:
+            row = tenant_for(conn, user, tenant)
+            return {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]},
+                    "filings": filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"])}
+
+    @app.post("/api/filings/step")
+    async def mark_filing_step(request: Request, user=Depends(current_user)):
+        data = await body(request)
+        step = str(data.get("step", ""))
+        code = str(data.get("code", "")).upper()
+        if step not in filings.STEP_KEYS or not re.fullmatch(r"[A-Z]{2}", code):
+            raise ApiError(400, "bad_request", "That step is not one we know.")
+        if not user["is_staff"] and step not in filings.CLIENT_STEPS:
+            raise ApiError(403, "forbidden", "Our team marks that step.")
+        try:
+            period_from = date.fromisoformat(str(data.get("period_from", "")))
+        except ValueError:
+            raise ApiError(400, "bad_request", "Which period is this for?")
+        with connect() as conn:
+            row = tenant_for(conn, user, str(data.get("tenant", "")))
+            if data.get("done", True):
+                conn.execute("INSERT INTO filing_steps (tenant_id, code, period_from, step, done_by) VALUES (%s, %s, %s, %s, %s) "
+                             "ON CONFLICT (tenant_id, code, period_from, step) DO NOTHING",
+                             (row["id"], code, period_from, step, user["id"]))
+            else:
+                conn.execute("DELETE FROM filing_steps WHERE tenant_id = %s AND code = %s AND period_from = %s AND step = %s",
+                             (row["id"], code, period_from, step))
+            audit(conn, user["id"], "filing.step_done" if data.get("done", True) else "filing.step_undone",
+                  tenant=str(row["id"]), code=code, period_from=period_from.isoformat(), step=step)
+            return {"filings": filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"])}
+
+    @app.get("/api/admin/filings/due")
+    def filings_due(user=Depends(staff_user)):
+        """Every client's returns that are waiting on something, or due this month, for the team."""
+        today = datetime.now(timezone.utc).date()
+        month = today.strftime("%Y-%m")
+        out = []
+        with connect() as conn:
+            for t in conn.execute("SELECT id, name, eu_scheme FROM tenants ORDER BY lower(name)").fetchall():
+                for f in filing_schedule(conn, t["id"], t["eu_scheme"], False):
+                    waiting = f["status"] in ("due", "overdue") or (f["status"] == "filed" and f["next"])
+                    if waiting or (f["deadline"][:7] == month and f["status"] != "filed"):
+                        out.append({"tenant": {"id": str(t["id"]), "name": t["name"], "eu_scheme": t["eu_scheme"]}, **f})
+        out.sort(key=lambda f: f["deadline"])
+        return {"today": today.isoformat(), "filings": out}
+
+
     # ------------------------------------------------------------ filed returns and other documents
+    def clean_filename(raw):
+        """The file's own name, without folders, and with a doubled extension (x.pdf.pdf) made single."""
+        name = Path(raw.replace("\\", "/")).name.strip()
+        return re.sub(r"(\.[A-Za-z0-9]{2,4})\1+$", r"\1", name, flags=re.I)
+
     def return_rows(conn, tenant_id, staff):
         # Clients see only what has been shared with them; staff see internal files as well.
         return conn.execute(
@@ -490,7 +556,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                 raise ApiError(400, "bad_request", "The period must end after it starts and be a year or less.")
         if kind == "return" and not (country and period_from):
             raise ApiError(400, "bad_request", "A filed return needs its country and period.")
-        filename = Path(str(data.get("filename", "")).replace("\\", "/")).name.strip()
+        filename = clean_filename(str(data.get("filename", "")))
         ext = Path(filename).suffix.lower()
         if not filename or len(filename) > 200 or ext not in RETURN_TYPES:
             raise ApiError(400, "bad_request", "That file type is not accepted. Use PDF, Excel, Word, CSV, an image, an email or a zip file.")
@@ -527,14 +593,43 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
 
     @app.put("/api/admin/returns/{return_id}")
     async def update_return(return_id: str, request: Request, user=Depends(staff_user)):
+        """Share or unshare a file, or correct its type, country, period or name."""
         return_id = valid_uuid(return_id)
-        visible = bool((await body(request)).get("visible_to_client"))
+        data = await body(request)
+        sets, args = [], []
+        if "visible_to_client" in data:
+            sets.append("visible_to_client = %s"); args.append(bool(data["visible_to_client"]))
+        if "kind" in data:
+            if data["kind"] not in DOC_KINDS:
+                raise ApiError(400, "bad_request", "Choose what kind of file this is.")
+            sets.append("kind = %s"); args.append(data["kind"])
+        if "country" in data:
+            c = str(data["country"] or "").strip().upper() or None
+            if c and not re.fullmatch(r"[A-Z]{2}", c):
+                raise ApiError(400, "bad_request", "Choose the country the file is for.")
+            sets.append("country = %s"); args.append(c)
+        if "period_from" in data or "period_to" in data:
+            try:
+                pf = date.fromisoformat(str(data.get("period_from"))) if data.get("period_from") else None
+                pt = date.fromisoformat(str(data.get("period_to"))) if data.get("period_to") else None
+            except ValueError:
+                raise ApiError(400, "bad_request", "Enter the first and last day of the period.")
+            if (pf is None) != (pt is None) or (pf and pt < pf):
+                raise ApiError(400, "bad_request", "The period must end after it starts.")
+            sets += ["period_from = %s", "period_to = %s"]; args += [pf, pt]
+        if "filename" in data:
+            name = clean_filename(str(data["filename"]))
+            if not name:
+                raise ApiError(400, "bad_request", "Enter a file name.")
+            sets.append("filename = %s"); args.append(name)
+        if not sets:
+            raise ApiError(400, "bad_request", "Nothing to change.")
         with connect() as conn:
-            row = conn.execute("UPDATE tenant_returns SET visible_to_client = %s WHERE id = %s RETURNING tenant_id",
-                               (visible, return_id)).fetchone()
+            row = conn.execute(f"UPDATE tenant_returns SET {', '.join(sets)} WHERE id = %s RETURNING tenant_id",
+                               (*args, return_id)).fetchone()
             if not row:
                 raise ApiError(404, "not_found", "We could not find that file.")
-            audit(conn, user["id"], "return.shared" if visible else "return.unshared", tenant=str(row["tenant_id"]), return_id=return_id)
+            audit(conn, user["id"], "return.updated", tenant=str(row["tenant_id"]), return_id=return_id, fields=sorted(data))
             return {"returns": return_rows(conn, row["tenant_id"], True)}
 
     @app.delete("/api/admin/returns/{return_id}")
@@ -555,7 +650,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (tenant_id,)).fetchone()
         t["shop_domain"] = source["ref"] if source else None
         t["countries"] = conn.execute(
-            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions "
+            "SELECT country, split_by_region, filing_currency, vat_included_rate::text AS vat_included_rate, filing_frequency, registered_regions, registered_from "
             "FROM tenant_countries WHERE tenant_id = %s ORDER BY (country <> 'US'), country",
             (tenant_id,)).fetchall()
         t["users"] = conn.execute(
@@ -641,11 +736,17 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                     regions = sorted({str(x).strip().upper() for x in regions if str(x).strip()})
                     if len(regions) > 80 or any(not re.fullmatch(r"[A-Z0-9]{1,3}", x) for x in regions):
                         raise ApiError(400, "bad_request", f"Enter the registered states for {code} as short codes, for example CA, NY, TX.")
-                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate, frequency, regions or None))
+                    since = None
+                    if item.get("registered_from"):
+                        try:
+                            since = date.fromisoformat(str(item["registered_from"])[:10])
+                        except ValueError:
+                            raise ApiError(400, "bad_request", f"Enter the date {code} registration starts from as a date.")
+                    rows.append((tenant_id, code, bool(item.get("split_by_region")), currency, rate, frequency, regions or None, since))
                 conn.execute("DELETE FROM tenant_countries WHERE tenant_id = %s", (tenant_id,))
                 for row in rows:
-                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency, registered_regions) "
-                                 "VALUES (%s, %s, %s, %s, %s, %s, %s)", row)
+                    conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency, registered_regions, registered_from) "
+                                 "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", row)
             audit(conn, user["id"], "tenant.updated", tenant=tenant_id, fields=sorted(k for k in data if k in ("name", "shop_domain", "countries")))
             return {"tenant": tenant_detail(conn, tenant_id)}
 
