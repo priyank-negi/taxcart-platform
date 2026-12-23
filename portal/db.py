@@ -111,6 +111,22 @@ ADDED_COLUMNS = [
       done_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       done_by UUID,
       PRIMARY KEY (tenant_id, code, period_from, step))""",
+    # What the client said about each calculation. Only ever added to, and tied to the exact file.
+    """CREATE TABLE IF NOT EXISTS filing_decisions (
+      id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      tenant_id UUID NOT NULL REFERENCES tenants(id) ON DELETE CASCADE,
+      code TEXT NOT NULL,
+      period_from DATE NOT NULL,
+      file_id UUID NOT NULL,
+      filename TEXT NOT NULL,
+      file_sha256 TEXT NOT NULL,
+      decision TEXT NOT NULL CHECK (decision IN ('approved', 'issue')),
+      comment TEXT,
+      by_user UUID,
+      by_email TEXT NOT NULL,
+      by_staff BOOLEAN NOT NULL,
+      at TIMESTAMPTZ NOT NULL DEFAULT now())""",
+    "CREATE INDEX IF NOT EXISTS filing_decisions_filing ON filing_decisions (tenant_id, code, period_from, id)",
     # Files kept per client: filed returns and anything else staff upload, shared with the client or internal.
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'return'",
     "ALTER TABLE tenant_returns ADD COLUMN IF NOT EXISTS visible_to_client BOOLEAN NOT NULL DEFAULT true",

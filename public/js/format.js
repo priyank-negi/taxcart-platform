@@ -476,7 +476,7 @@ export function returnCountries(schedule, scheme = null) {
   return out;
 }
 
-export const DOC_KINDS = [['return', 'Filed return', true], ['payment', 'Payment confirmation', true], ['calculation', 'Calculation for approval', true], ['registration', 'Registration document', true],
+export const DOC_KINDS = [['return', 'Filed return', true], ['payment', 'Payment confirmation', true], ['calculation', 'Calculation for approval', true], ['report', 'Order report', true], ['registration', 'Registration document', true],
   ['working', 'Working papers', false], ['correspondence', 'Correspondence', false], ['other', 'Other', false]];
 const kindLabel = (k) => DOC_KINDS.find(([key]) => key === k)?.[1] ?? 'Other';
 export const kindVisibleByDefault = (k) => DOC_KINDS.find(([key]) => key === k)?.[2] ?? false;

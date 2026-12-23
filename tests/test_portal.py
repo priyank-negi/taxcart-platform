@@ -70,7 +70,7 @@ class Portal:
         settings = config.Settings(
             database_url=DB, engine_url="http://engine.invalid", engine_key="k", origins=("http://localhost",),
             session_days=7, cookie_secure=False, bootstrap_email=ADMIN[0], bootstrap_password=ADMIN[1],
-            resend_api_key=resend_api_key)
+            resend_api_key=resend_api_key, team_email="team@taxcart.test")
 
         def fake_fetch(_settings, shop, date_from, date_to, countries, split, filing=None, included=None):
             self.engine_calls.append((shop, date_from, date_to, countries, split, filing))
@@ -81,7 +81,13 @@ class Portal:
 
         def fake_orders(_settings, shop, date_from, date_to, countries):
             self.order_calls = getattr(self, "order_calls", []) + [(shop, countries)]
-            return {"truncated": False, "orders": [{"name": "#1", "order_id": 1, "country": "GB"}]}
+            return {"truncated": False, "orders": [
+                {"name": "#1", "order_id": 1, "country": "GB", "local_date": "2026-08-05", "source_name": "web",
+                 "charged_currency": "GBP", "charged_net_sales": "100.0000", "charged_tax": "20.0000"},
+                {"name": "=2+3", "order_id": 2, "country": "GB", "local_date": "2026-08-06", "source_name": "pos",
+                 "charged_currency": "GBP", "charged_net_sales": "120.0000", "charged_tax": "0"}],
+                "refunds": [{"name": "#0", "order_id": 9, "country": "GB", "local_date": "2026-08-07", "order_date": "2026-07-30",
+                             "order_untaxed": False, "charged_currency": "GBP", "charged_net_sales": "10.0000", "charged_tax": "2.0000"}]}
 
         self.app = create_app(settings, fetch_summary=fake_fetch, fetch_orders=fake_orders)
 
@@ -748,3 +754,160 @@ def test_staff_can_correct_a_file(portal):
     assert r.status_code == 200
     row = r.json()["returns"][0]
     assert row["period_from"] == "2026-07-01" and row["filename"] == "NZ Q3.pdf"
+
+
+def _gb(staff):
+    tid = make_tenant(staff, countries=(("GB", False, "GBP"),))
+    staff.put(f"/api/admin/tenants/{tid}", headers=H, json={"countries": [
+        {"country": "GB", "filing_currency": "GBP", "filing_frequency": "quarterly", "registered_from": "2026-08-01"}]})
+    ref = {"tenant": tid, "code": "GB", "period_from": "2026-08-01"}
+
+    def filing(who):
+        return next(f for f in who.get(f"/api/filings?tenant={tid}").json()["filings"] if f["period_from"] == "2026-08-01")
+
+    def calc(name, content=PDF, visible=True):
+        r = staff.post(f"/api/admin/tenants/{tid}/returns", headers=H, json={
+            "kind": "calculation", "country": "GB", "period_from": "2026-08-01", "period_to": "2026-09-30",
+            "visible_to_client": visible, "filename": name, "content": _b64.b64encode(content).decode()})
+        assert r.status_code == 200, r.text
+        return r.json()["id"]
+    return tid, ref, filing, calc
+
+
+def _step(f, key):
+    return next(s for s in f["steps"] if s["key"] == key)
+
+
+def test_calculation_approval_receipt_and_history(monkeypatch):
+    from portal import mailer
+    sent = []
+    monkeypatch.setattr(mailer, "send", lambda _s, to, subject, text, html: sent.append((to, subject, text)) or True)
+    portal = Portal()
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    other = make_tenant(staff, name="Beta", shop="shop-b.myshopify.com")
+    stranger = portal.client_login(staff, other, "x@beta.test")
+    post = lambda who, path, **kw: who.post(path, json={**ref, **kw}, headers=H)
+    receipt = {"filename": "receipt.pdf", "content": _b64.b64encode(PDF).decode()}
+
+    # Nothing to approve yet; ticking is not a way round it, for client or staff; nor is paying first.
+    assert post(owner, "/api/filings/decision", decision="approved", file_id="x").status_code == 409
+    assert post(owner, "/api/filings/step", step="calc_approved").status_code == 400
+    assert post(staff, "/api/filings/step", step="calc_approved").status_code == 400
+    assert post(staff, "/api/filings/step", step="calc_shared").status_code == 400
+    assert post(owner, "/api/filings/step", step="funds").status_code == 403
+    assert post(owner, "/api/filings/receipt", **receipt).status_code == 409
+
+    # A team-only draft does not count as shared.
+    calc("draft.pdf", visible=False)
+    assert not _step(filing(staff), "calc_shared")["done"] and filing(owner)["calculation"] is None
+
+    first = calc("calc v1.pdf")
+    assert _step(filing(owner), "calc_shared")["done"]
+    assert post(owner, "/api/filings/decision", decision="issue", file_id=first).status_code == 400      # must say what
+    assert post(stranger, "/api/filings/decision", decision="approved", file_id=first).status_code == 404
+    r = post(owner, "/api/filings/decision", decision="issue", file_id=first, comment="Order #12 was over 135")
+    assert r.status_code == 200
+    f = filing(staff)
+    assert not _step(f, "calc_shared")["done"] and f["decision"] == "issue"
+    assert f["next"]["key"] == "calc_shared"          # the correction is what our team does next
+    assert sent[-1][0] == "team@taxcart.test" and "Order #12" in sent[-1][2]
+
+    # A corrected file needs its own approval, and the old one can no longer be approved.
+    second = calc("calc v2.pdf", PDF + b"2")
+    f = filing(owner)
+    assert _step(f, "calc_shared")["done"] and not _step(f, "calc_approved")["done"] and f["decision"] is None
+    assert post(owner, "/api/filings/decision", decision="approved", file_id=first).status_code == 409
+    assert post(owner, "/api/filings/decision", decision="approved", file_id=second).status_code == 200
+    f = filing(staff)
+    assert _step(f, "calc_approved")["done"] and _step(f, "calc_approved")["by"] == "owner@acme.test"
+    assert [(h["decision"], h["filename"]) for h in f["history"]] == [("issue", "calc v1.pdf"), ("approved", "calc v2.pdf")]
+
+    # The approved file is evidence: no deleting, hiding or renaming it.
+    assert staff.delete(f"/api/admin/returns/{second}", headers=H).status_code == 409
+    assert staff.put(f"/api/admin/returns/{second}", json={"visible_to_client": False}, headers=H).status_code == 409
+
+    # Now the receipt, which our team still has to check.
+    assert post(owner, "/api/filings/receipt", filename="r.exe", content="AAAA").status_code == 400
+    assert post(stranger, "/api/filings/receipt", **receipt).status_code == 404
+    assert post(owner, "/api/filings/receipt", **receipt).status_code == 200
+    f = filing(staff)
+    assert _step(f, "funds")["done"] and not _step(f, "instruct")["done"]
+    assert "receipt" in sent[-1][1].lower()
+
+    # Approving again after a third version is shared starts from nothing.
+    calc("calc v3.pdf", PDF + b"3")
+    assert not _step(filing(owner), "calc_approved")["done"]
+
+
+def test_filed_without_approval_never_looks_approved(portal):
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    staff.post(f"/api/admin/tenants/{tid}/returns", headers=H, json={"country": "GB", "period_from": "2026-08-01",
+               "period_to": "2026-09-30", "filename": "UK.pdf", "content": _b64.b64encode(PDF).decode()})
+    f = filing(staff)
+    assert f["status"] == "filed" and f["next"] is None
+    for key in ("orders", "calc_approved", "funds"):
+        assert not _step(f, key)["done"] and _step(f, key)["skipped"]
+
+
+def test_staff_can_record_an_approval_given_by_email(portal):
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    fid = calc("calc.pdf")
+    assert staff.post("/api/filings/decision", json={**ref, "decision": "approved", "file_id": fid, "comment": "Email 7 Oct"}, headers=H).status_code == 200
+    seen = filing(owner)["history"][0]
+    assert seen["recorded_by_team"] and seen["by"] == "our team"            # never shown as the client's own click
+
+
+def test_order_report_is_shared_and_frozen(portal):
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    url = f"/api/filings/report?tenant={tid}&code=GB&period_from=2026-08-01"
+    assert owner.get(url).status_code == 404
+    assert owner.post("/api/admin/filings/report", json=ref, headers=H).status_code == 403
+    r = staff.post("/api/admin/filings/report", json=ref, headers=H)
+    assert r.status_code == 200, r.text
+    assert portal.order_calls[-1] == ("shop-a.myshopify.com", ["GB"])
+    assert _step(filing(owner), "reports_shared")["done"]
+    rep = owner.get(url).json()
+    assert [(x["type"], x["order"], x["total"]) for x in rep["rows"]] == [
+        ("Order", "#1", "120.00"), ("Order", "'=2+3", "120.00"), ("Refund", "#0", "-12.00")]
+    assert rep["rows"][1]["note"] == "No tax charged in Shopify"
+    t = rep["totals"][0]
+    assert (t["orders"], t["refunds"], t["net"], t["tax"], t["total"]) == (2, 1, "210.00", "18.00", "228.00")
+    assert owner.get(f"/api/returns/{rep['id']}/download").status_code == 200
+    # Still running: nothing to share yet.
+    fs = staff.get(f"/api/filings?tenant={tid}").json()["filings"]
+    running = next(f for f in fs if f["status"] == "open")
+    assert staff.post("/api/admin/filings/report", json={**ref, "period_from": running["period_from"]}, headers=H).status_code == 400
+
+
+def test_order_report_works_vat_out_of_the_price():
+    from portal import orderreport
+    found = {"orders": [{"name": "#1", "order_id": 1, "country": "NL", "local_date": "2026-11-02", "charged_currency": "EUR",
+                         "charged_net_sales": "121.00", "charged_tax": "0"}],
+             "refunds": [{"name": "#1", "order_id": 1, "country": "NL", "local_date": "2026-11-05", "order_date": "2026-11-02", "order_untaxed": True,
+                          "charged_currency": "EUR", "charged_net_sales": "60.50", "charged_tax": "0"}]}
+    rep = orderreport.read(orderreport.build(found, "s.myshopify.com", {"NL": "21.00"}))
+    assert [(r["net"], r["tax"], r["total"]) for r in rep["rows"]] == [("100.00", "21.00", "121.00"), ("-50.00", "-10.50", "-60.50")]
+
+
+def test_client_is_emailed_only_when_staff_ask(monkeypatch):
+    from portal import mailer
+    sent = []
+    monkeypatch.setattr(mailer, "send", lambda _s, to, subject, text, html: sent.append((to, subject, text)) or True)
+    portal = Portal(resend_api_key="k")
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    assert staff.post("/api/admin/filings/notify", json={**ref, "what": "calculation"}, headers=H).status_code == 409
+    calc("calc.pdf")
+    assert staff.post("/api/admin/filings/notify", json={**ref, "what": "calculation"}, headers=H).status_code == 400   # no logins
+    staff.post(f"/api/admin/tenants/{tid}/users", json={"email": "owner@acme.test"}, headers=H)
+    before = len(sent)
+    r = staff.post("/api/admin/filings/notify", json={**ref, "what": "calculation"}, headers=H)
+    assert r.status_code == 200 and r.json()["emailed"] == ["owner@acme.test"]
+    assert len(sent) == before + 1 and "approve" in sent[-1][1] and "\u2014" not in sent[-1][2]

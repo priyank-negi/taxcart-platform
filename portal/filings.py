@@ -17,12 +17,13 @@ MONTHS = {"monthly": 1, "two_monthly": 2, "quarterly": 3, "six_monthly": 6, "ann
 # so their wording never reaches the client). auto: done by itself when a file of that kind is uploaded.
 def _vat(filed_month, tax="VAT"):
     return [
-        {"key": "reports_shared", "label": "Sales reports shared for your review", "who": "team", "client_sees": True, "at": (1, 3)},
+        {"key": "reports_shared", "label": "Sales reports shared for your review", "who": "team", "client_sees": True, "at": (1, 3), "auto": "report"},
         {"key": "orders", "label": "Review the reports and confirm, with any supporting invoices", "who": "client", "client_sees": True, "at": (1, 5)},
         {"key": "to_vendor", "label": "Sales data and invoices sent to the tax preparation team for calculation", "who": "team", "client_sees": False, "at": (1, 5)},
         {"key": "calc_shared", "label": f"Final {tax} calculation and payment amount shared", "who": "team", "client_sees": True, "at": (1, 7), "auto": "calculation"},
+        {"key": "calc_approved", "label": "Check and approve the calculation", "who": "client", "client_sees": True, "at": (1, 8)},
         {"key": "funds", "label": f"Pay the {tax} and send us the payment receipt", "who": "client", "client_sees": True, "at": (1, 10), "auto": "payment"},
-        {"key": "instruct", "label": "Payment receipt passed on and filing instructed", "who": "team", "client_sees": False, "at": (1, 11)},
+        {"key": "instruct", "label": "Payment receipt checked and filing instructed", "who": "team", "client_sees": False, "at": (1, 11)},
         {"key": "followup", "label": "Filing confirmation and receipt requested", "who": "team", "client_sees": False, "at": (filed_month, 1)},
         {"key": "filed", "label": "Filed return shared with you", "who": "team", "client_sees": True, "at": (filed_month, 5), "auto": "return"},
     ]
@@ -31,7 +32,7 @@ def _vat(filed_month, tax="VAT"):
 US_STEPS = [
     {"key": "fetch", "label": "Gross sales, net sales and tax due fetched for each registered state", "who": "team", "client_sees": False, "at": (1, 2)},
     {"key": "reports_shared", "label": "Sales reports and tax calculations shared for your review", "who": "team", "client_sees": True, "at": (1, 2), "auto": "calculation"},
-    {"key": "orders", "label": "Review the reports and confirm, or tell us what looks wrong", "who": "client", "client_sees": True, "at": (1, 4)},
+    {"key": "calc_approved", "label": "Check and approve the calculation", "who": "client", "client_sees": True, "at": (1, 4)},
     {"key": "approved", "label": "Filings approved for submission", "who": "team", "client_sees": True, "at": (1, 5),
      "note": "If there is no reply, we follow up and file on the data we have, as agreed in the filing authorisation."},
     {"key": "filed", "label": "Filed returns and transaction files shared with you", "who": "team", "client_sees": True, "at": (1, 15), "auto": "return"},
@@ -134,10 +135,12 @@ def obligations(countries, scheme):
     return out
 
 
-def schedule(countries, scheme, done, docs, today=None, client=False):
+def schedule(countries, scheme, done, docs, today=None, client=False, decisions=None):
     """Every filing from each return's start date to the period open now, newest first.
 
-    done: {(code, period_from, step): (done_at, done_by)}; docs: set of (code, period_from, kind)."""
+    done: {(code, period_from, step): (done_at, done_by)}; docs: set of (code, period_from, kind).
+    decisions: {(code, period_from): the client's latest word on the calculation shared now}."""
+    decisions = decisions or {}
     today = today or date.today()
     filings = []
     for ob in obligations(countries, scheme):
@@ -146,22 +149,27 @@ def schedule(countries, scheme, done, docs, today=None, client=False):
         for p_from, p_to in periods(start, ob["months"], today):
             due = deadline(ob["code"], scheme, p_to)
             tpl = template(ob["code"], ob["name"])
+            decision = decisions.get((ob["code"], p_from))
             steps = []
             for s in tpl["steps"]:
                 if client and not s["client_sees"]:
                     continue
                 mark = done.get((ob["code"], p_from, s["key"]))
                 auto = s.get("auto") and (ob["code"], p_from, s["auto"]) in docs
+                if s["key"] == "calc_approved":        # only a recorded decision counts, never a tick
+                    mark = (decision["at"], decision["by"]) if decision and decision["decision"] == "approved" else None
+                if s.get("auto") == "calculation" and decision and decision["decision"] == "issue":
+                    mark = auto = None                 # back with our team until a new file is shared
                 steps.append({"key": s["key"], "label": s["label"], "who": s["who"], "client_sees": s["client_sees"],
                               "due": step_date(p_to, s["at"]).isoformat(), "done": bool(mark or auto), "note": s.get("note"),
-                              "done_at": mark[0].isoformat() if mark and mark[0] else None, "auto": bool(auto and not mark)})
+                              "done_at": mark[0].isoformat() if mark and mark[0] else None, "auto": bool(auto and not mark),
+                              "by": mark[1] if mark else None, "needs_file": s.get("auto") == "calculation"})
             filed = any(s["key"] == "filed" and s["done"] for s in steps)
-            if filed:                                  # a filed return settles every step before it
-                for s in steps:
-                    if s["key"] == "filed":
-                        break
-                    s["done"] = True
+            for s in steps:                            # filed anyway: say the step has no record, never that it was done
+                s["skipped"] = filed and not s["done"]
             open_steps = [s for s in steps if not s["done"]]
+            if decision and decision["decision"] == "issue":   # a corrected calculation comes before anything else
+                open_steps.sort(key=lambda s: not s["needs_file"])
             if p_to >= today:
                 status = "open"                        # period still running
             elif filed:
@@ -172,6 +180,6 @@ def schedule(countries, scheme, done, docs, today=None, client=False):
                 status = "due"
             filings.append({"code": ob["code"], "name": ob["name"], "period_from": p_from.isoformat(),
                             "period_to": p_to.isoformat(), "deadline": due.isoformat(), "deadline_note": tpl["note"], "status": status,
-                            "next": open_steps[0] if open_steps and status != "open" else None, "steps": steps})
+                            "next": open_steps[0] if open_steps and status not in ("open", "filed") else None, "steps": steps})
     filings.sort(key=lambda f: (f["period_to"], f["code"]), reverse=True)
     return filings

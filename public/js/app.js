@@ -1,6 +1,6 @@
 import { createApi } from './api.js';
 import { ICONS } from './icons.js';
-import { filingsPage, dueStrip } from './filings.js';
+import { filingsPage, dueStrip, reportTable } from './filings.js';
 import { esc, PERIODS, periodRange, emptyState, errorState, salesTaxReport, salesTaxCsv, csvFileName, clientCard, countryOptions, defaultFilingCurrency, EU27, tempPasswordNotice, returnsPage, guessFromFileName, kindVisibleByDefault, reviewCsv, ordersCsv, toggleFolded } from './format.js';
 
 const root = document.getElementById('app');
@@ -23,7 +23,7 @@ const state = {
   team: { status: 'idle', staff: [], me: null, notice: null, error: '' },
   preview: false, // staff seeing the report as the client's logins see it
   returns: { status: 'idle', data: null, error: '', notice: null, busy: false, pending: [], tab: null, editing: null },
-  filings: { status: 'idle', data: null, due: null, error: '', tab: null, tenantId: null, focus: null },
+  filings: { status: 'idle', data: null, due: null, error: '', tab: null, tenantId: null, focus: null, report: null, issueFor: null, busy: false, info: '' },
 };
 let token = 0; // guards against an older response overwriting a newer screen
 const OPTIONS = countryOptions();
@@ -188,15 +188,38 @@ function renderFilings() {
   if (f.status === 'error') return top + errorState(f.error);
   if (f.status !== 'ready' || f.tenantId !== tenant.id) return `${top}<div class="loading" role="status">Loading…</div>`;
   const note = f.notice ? `<div class="form-error spaced" role="status">${esc(f.notice)}</div>` : '';
-  f.notice = null;
-  return top + note + filingsPage(f.data, { staff: staffTools(), tab: f.tab, due: staffTools() ? f.due : null, today: today() });
+  const info = f.info ? `<div class="form-info spaced" role="status">${esc(f.info)}</div>` : '';
+  f.notice = null; f.info = '';
+  return top + note + info + filingsPage(f.data, { staff: staffTools(), tab: f.tab, due: staffTools() ? f.due : null, today: today(),
+    readOnly: state.preview, report: f.report, issueFor: f.issueFor, busy: f.busy });
 }
+
+/** Do something to one filing, then show its new state with that filing still open. */
+async function filingAction(el, work) {
+  const f = state.filings, key = `${el.dataset.code}-${el.dataset.period}`;
+  if (f.busy) return;
+  const ref = { tenant: el.dataset.tenant, code: el.dataset.code, period_from: el.dataset.period };
+  const repaint = () => { paintMain(); const box = document.getElementById(`filing-${key}`); if (box) box.open = true; };
+  f.busy = true; repaint();
+  try {
+    const r = await work(ref, key);
+    if (r?.filings) f.data.filings = r.filings;
+    if (r?.info) f.info = r.info;
+  } catch (e) { f.notice = e.message; }
+  f.busy = false; repaint();
+}
+const readAsBase64 = (file) => new Promise((resolve, reject) => {
+  const reader = new FileReader();
+  reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+  reader.onerror = () => reject(new Error('The file could not be read.'));
+  reader.readAsDataURL(file);
+});
 
 async function loadFilings({ quiet = false } = {}) {
   const tenant = currentTenant();
   if (!tenant) return;
   const f = state.filings;
-  if (!quiet) { f.status = 'loading'; paintMain(); }
+  if (!quiet) { f.status = 'loading'; f.report = null; f.issueFor = null; paintMain(); }
   try {
     const [data, due] = await Promise.all([api.filings(tenant.id), isStaff() && state.view === 'filings' ? api.filingsDue() : Promise.resolve(f.due)]);
     Object.assign(f, { status: 'ready', data, due, tenantId: tenant.id, error: '' });
@@ -481,6 +504,10 @@ root.addEventListener('submit', async (ev) => {
       putTenant(tenant); notify(tenant.id, 'Client added. Connect their store, choose their countries, then add a login.');
       refreshSession();
     } catch (e) { notify(null, e.message, { error: true }); }
+  } else if (form.id === 'calc-issue') {
+    const comment = form.elements.comment.value.trim();
+    if (!comment) return;
+    await filingAction(form, async (ref) => { const r = await api.decide({ ...ref, decision: 'issue', file_id: form.dataset.file, comment }); state.filings.issueFor = null; return { ...r, info: 'Thanks. Our team has been told and will check it.' }; });
   } else if (form.id === 'add-staff') {
     const email = form.elements.email.value.trim();
     if (!email) { state.team.notice = { text: 'Enter an email address.', error: true }; return paintMain(); }
@@ -497,7 +524,10 @@ root.addEventListener('submit', async (ev) => {
   }
 });
 
-root.addEventListener('change', (ev) => {
+root.addEventListener('input', (ev) => {
+  if (ev.target.id === 'report-search' && state.filings.report) document.getElementById('report-rows').innerHTML = reportTable(state.filings.report.data, ev.target.value);
+});
+root.addEventListener('change', async (ev) => {
   const el = ev.target;
   if (el.id === 'tenant') {
     state.tenantId = el.value; state.returns.notice = null;
@@ -506,6 +536,12 @@ root.addEventListener('change', (ev) => {
     loadFilings({ quiet: true });
     if (state.view !== 'sales') { state.view = 'sales'; render(); }
     loadReport();
+  }
+  else if (el.dataset.receipt) {
+    const file = el.files?.[0];
+    if (!file) return;
+    if (file.size > 10 * 1024 * 1024) { state.filings.notice = 'The file is larger than 10 MB.'; paintMain(); return; }
+    await filingAction(el, async (ref) => ({ ...await api.receipt({ ...ref, filename: file.name, content: await readAsBase64(file) }), info: 'Receipt received. Our team will check it before the return is filed.' }));
   }
   else if (el.id === 'doc-files') {
     const known = new Set((state.returns.data?.schedule ?? []).map((c) => c.country));
@@ -628,6 +664,17 @@ root.addEventListener('click', async (ev) => {
       paintMain();
       const box = document.getElementById(`filing-${state.filings.focus}`); if (box) box.open = true;
     } catch (e) { if (el.type === 'checkbox') el.checked = !done; state.filings.notice = e.message; paintMain(); }
+  }
+  else if (a === 'view-report') await filingAction(el, async (ref, key) => { state.filings.report = { key, data: await api.orderReport(ref) }; });
+  else if (a === 'close-report') { const box = el.closest('.filing'); state.filings.report = null; paintMain(); const again = box && document.getElementById(box.id); if (again) again.open = true; }
+  else if (a === 'share-report') await filingAction(el, async (ref) => { state.filings.report = null; return { ...await api.admin.shareReport(ref), info: 'Order report shared. The client can see it now.' }; });
+  else if (a === 'notify-client') await filingAction(el, async (ref) => { const r = await api.admin.notifyClient({ ...ref, what: el.dataset.what }); return { ...r, info: `Emailed ${r.emailed.join(', ')}.` }; });
+  else if (a === 'approve-calc') await filingAction(el, async (ref) => { const r = await api.decide({ ...ref, decision: 'approved', file_id: el.dataset.file }); state.filings.issueFor = null; return { ...r, info: 'Approval recorded.' }; });
+  else if (a === 'open-issue') {
+    const box = el.closest('.filing'), key = box.id.replace('filing-', '');
+    state.filings.issueFor = state.filings.issueFor === key ? null : key;
+    paintMain(); const again = document.getElementById(box.id); if (again) again.open = true;
+    document.getElementById('issue-text')?.focus();
   }
   else if (a === 'returns-tab') { state.returns.tab = el.dataset.code; state.returns.editing = null; paintMain(); }
   else if (a === 'edit-doc') { state.returns.editing = el.dataset.return; paintMain(); }

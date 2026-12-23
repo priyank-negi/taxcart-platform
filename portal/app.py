@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import UniqueViolation
 
-from . import config, db, engine, filings, mailer, security
+from . import config, db, engine, filings, mailer, orderreport, security
 
 logger = logging.getLogger("portal")
 COOKIE = "tc_session"
@@ -44,7 +44,7 @@ RETURN_TYPES = {".pdf": ("application/pdf", b"%PDF-"),
                 ".txt": ("text/plain", None),
                 ".eml": ("message/rfc822", None)}
 # Kinds of file, and whether the client sees each by default.
-DOC_KINDS = {"return": True, "payment": True, "calculation": True, "registration": True, "working": False, "correspondence": False, "other": False}
+DOC_KINDS = {"return": True, "payment": True, "calculation": True, "report": True, "registration": True, "working": False, "correspondence": False, "other": False}
 RESET_MINUTES = 30            # how long an emailed reset link works
 INVITE_DAYS = 7               # how long a "set your password" link for a new login works
 RESET_PER_EMAIL_HOUR = 3      # reset emails one address can be sent per hour
@@ -435,12 +435,37 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         countries = conn.execute(
             "SELECT country, filing_currency, filing_frequency, registered_from FROM tenant_countries WHERE tenant_id = %s",
             (tenant_id,)).fetchall()
-        done = {(r["code"], r["period_from"], r["step"]): (r["done_at"], r["done_by"]) for r in conn.execute(
-            "SELECT code, period_from, step, done_at, done_by FROM filing_steps WHERE tenant_id = %s", (tenant_id,))}
-        docs = {(r["country"], r["period_from"], r["kind"]) for r in conn.execute(
-            "SELECT DISTINCT country, period_from, kind FROM tenant_returns WHERE tenant_id = %s AND period_from IS NOT NULL "
-            "AND kind IN ('return', 'payment', 'calculation') AND (%s OR visible_to_client)", (tenant_id, not client))}
-        return filings.schedule(countries, scheme, done, docs, today=datetime.now(timezone.utc).date(), client=client)
+        def named(email, by_staff):
+            # Clients see their own people by name and ours as the team.
+            return None if not email else "our team" if by_staff and client else email
+        done = {(r["code"], r["period_from"], r["step"]): (r["done_at"], named(r["email"], r["is_staff"])) for r in conn.execute(
+            "SELECT f.code, f.period_from, f.step, f.done_at, u.email, u.is_staff FROM filing_steps f "
+            "LEFT JOIN users u ON u.id = f.done_by WHERE f.tenant_id = %s", (tenant_id,))}
+        docs, latest = set(), {}
+        for r in conn.execute(
+                "SELECT id::text AS id, country, period_from, kind, filename, uploaded_at, visible_to_client FROM tenant_returns "
+                "WHERE tenant_id = %s AND period_from IS NOT NULL AND kind IN ('return', 'payment', 'calculation', 'report') "
+                "AND (%s OR visible_to_client) ORDER BY uploaded_at", (tenant_id, not client)):
+            shared = r["kind"] not in ("calculation", "report")
+            if shared or r["visible_to_client"]:       # a calculation or report counts once the client can see it
+                docs.add((r["country"], r["period_from"], r["kind"]))
+                latest[(r["country"], r["period_from"], r["kind"])] = {"id": r["id"], "filename": r["filename"], "uploaded_at": r["uploaded_at"].isoformat()}
+        history, decisions = {}, {}
+        for r in conn.execute("SELECT code, period_from, file_id::text AS file_id, filename, decision, comment, by_email, by_staff, at "
+                              "FROM filing_decisions WHERE tenant_id = %s ORDER BY id", (tenant_id,)):
+            key = (r["code"], r["period_from"])
+            entry = {"decision": r["decision"], "comment": r["comment"], "filename": r["filename"], "by": named(r["by_email"], r["by_staff"]),
+                     "recorded_by_team": r["by_staff"], "at": r["at"]}
+            history.setdefault(key, []).append(entry)
+            if latest.get((*key, "calculation"), {}).get("id") == r["file_id"]:
+                decisions[key] = entry
+        out = filings.schedule(countries, scheme, done, docs, today=datetime.now(timezone.utc).date(), client=client, decisions=decisions)
+        for f in out:
+            key = (f["code"], date.fromisoformat(f["period_from"]))
+            f["calculation"], f["report"] = latest.get((*key, "calculation")), latest.get((*key, "report"))
+            f["decision"] = decisions.get(key) and decisions[key]["decision"]
+            f["history"] = [{**h, "at": h["at"].isoformat()} for h in history.get(key, [])]
+        return out
 
     @app.get("/api/filings")
     def list_filings(tenant: str, user=Depends(current_user)):
@@ -458,12 +483,18 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             raise ApiError(400, "bad_request", "That step is not one we know.")
         if not user["is_staff"] and step not in filings.CLIENT_STEPS:
             raise ApiError(403, "forbidden", "Our team marks that step.")
+        if step == "calc_approved":
+            raise ApiError(400, "bad_request", "Approve the calculation itself, so the approval is kept with the file.")
+        if not user["is_staff"] and (step == "funds" or not data.get("done", True)):
+            raise ApiError(403, "forbidden", "Upload the payment receipt instead." if step == "funds" else "Please ask our team to change that.")
         try:
             period_from = date.fromisoformat(str(data.get("period_from", "")))
         except ValueError:
             raise ApiError(400, "bad_request", "Which period is this for?")
         with connect() as conn:
-            row = tenant_for(conn, user, str(data.get("tenant", "")))
+            row, f = filing_from(conn, user, data)
+            if data.get("done", True) and any(x["key"] == step and x["needs_file"] for x in f["steps"]):
+                raise ApiError(400, "bad_request", "Upload the calculation on the Returns page. That ticks this step.")
             if data.get("done", True):
                 conn.execute("INSERT INTO filing_steps (tenant_id, code, period_from, step, done_by) VALUES (%s, %s, %s, %s, %s) "
                              "ON CONFLICT (tenant_id, code, period_from, step) DO NOTHING",
@@ -474,6 +505,190 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             audit(conn, user["id"], "filing.step_done" if data.get("done", True) else "filing.step_undone",
                   tenant=str(row["id"]), code=code, period_from=period_from.isoformat(), step=step)
             return {"filings": filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"])}
+
+    # ------------------------------------------------------------ order report, approval, receipt
+    def filing_from(conn, user, data):
+        """The client and the filing a request is about, checked against the client's own calendar."""
+        row = tenant_for(conn, user, str(data.get("tenant", "")))
+        key = (str(data.get("code", "")).upper(), str(data.get("period_from", "")))
+        for f in filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"]):
+            if (f["code"], f["period_from"]) == key:
+                return row, f
+        raise ApiError(404, "not_found", "We could not find that filing.")
+
+    def filings_reply(conn, user, row, **extra):
+        return {"filings": filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"]), **extra}
+
+    def filing_title(row, f):
+        return f"{row['name']} {f['name']}, {f['period_from']} to {f['period_to']}"
+
+    def tell_team(background, subject, text):
+        if settings.team_email:
+            background.add_task(mailer.send, settings, settings.team_email, subject, text,
+                                "".join(f"<p>{escape(line)}</p>" for line in text.split("\n") if line))
+
+    def read_file(data):
+        """Name, type and bytes of an uploaded file, refused unless it is a kind we accept."""
+        filename = clean_filename(str(data.get("filename", "")))
+        ext = Path(filename).suffix.lower()
+        if not filename or len(filename) > 200 or ext not in RETURN_TYPES:
+            raise ApiError(400, "bad_request", "That file type is not accepted. Use PDF, Excel, Word, CSV, an image, an email or a zip file.")
+        try:
+            content = base64.b64decode(str(data.get("content", "")), validate=True)
+        except ValueError:
+            raise ApiError(400, "bad_request", "The file could not be read.")
+        if not content:
+            raise ApiError(400, "bad_request", "The file is empty.")
+        if len(content) > MAX_RETURN_BYTES:
+            raise ApiError(400, "bad_request", "The file is larger than 10 MB.")
+        content_type, magic = RETURN_TYPES[ext]
+        if magic and not content.startswith(magic):
+            raise ApiError(400, "bad_request", f"That file does not look like a {ext[1:].upper()} file.")
+        return filename, content_type, content
+
+    def store_file(conn, user, tenant_id, f, kind, filename, content_type, content):
+        new_id = conn.execute(
+            """INSERT INTO tenant_returns (tenant_id, kind, visible_to_client, country, period_from, period_to, label,
+                                           filename, content_type, size, data, uploaded_by)
+               VALUES (%s, %s, true, %s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id::text AS id""",
+            (tenant_id, kind, f["code"], f["period_from"], f["period_to"], filename[:120], filename, content_type,
+             len(content), content, user["id"])).fetchone()["id"]
+        audit(conn, user["id"], "return.uploaded", tenant=str(tenant_id), return_id=new_id, kind=kind, country=f["code"],
+              visible=True, period_from=f["period_from"], period_to=f["period_to"])
+        return new_id
+
+    @app.post("/api/admin/filings/report")
+    async def share_order_report(request: Request, user=Depends(staff_user)):
+        """Freeze the period's orders and refunds into a file and share it, so what the client checked stays as it was."""
+        data = await body(request)
+        with connect() as conn:
+            row, f = filing_from(conn, user, data)
+            if f["status"] == "open":
+                raise ApiError(400, "bad_request", "The period is still running. Share the report once it has ended.")
+            if f["status"] == "filed":
+                raise ApiError(409, "filed", "This return is already filed.")
+            source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (row["id"],)).fetchone()
+            countries = conn.execute("SELECT country, vat_included_rate FROM tenant_countries WHERE tenant_id = %s", (row["id"],)).fetchall()
+        if not source:
+            raise ApiError(400, "not_set_up", "This client's Shopify store is not connected. Upload their sales report as a file instead.")
+        wanted = [c for c in countries if c["country"] == f["code"] or (f["code"] == "EU" and c["country"] in EU27)]
+        try:
+            found = fetch_orders(settings, source["ref"], date.fromisoformat(f["period_from"]), date.fromisoformat(f["period_to"]),
+                                 sorted(c["country"] for c in wanted))
+        except engine.EngineError as e:
+            raise ApiError(e.status, "report_unavailable", str(e))
+        if found.get("truncated"):
+            raise ApiError(400, "too_many", "There are more than 20,000 orders in this period, too many for one report.")
+        if "refunds" not in found:
+            raise ApiError(503, "report_unavailable", "The reporting service is still updating. Please try again in a few minutes.")
+        content = orderreport.build(found, source["ref"], {c["country"]: c["vat_included_rate"] for c in wanted if c["vat_included_rate"]})
+        with connect() as conn:
+            name = clean_filename(f"{row['name']} - {f['name']} - Order report - {f['period_from'][:7]} to {f['period_to'][:7]}.csv")
+            store_file(conn, user, row["id"], f, "report", name, "text/csv", content)
+            return filings_reply(conn, user, row)
+
+    @app.get("/api/filings/report")
+    def view_order_report(tenant: str, code: str, period_from: str, user=Depends(current_user)):
+        with connect() as conn:
+            row, f = filing_from(conn, user, {"tenant": tenant, "code": code, "period_from": period_from})
+            if not f["report"]:
+                raise ApiError(404, "not_found", "No order report has been shared for this period yet.")
+            data = conn.execute("SELECT data FROM tenant_returns WHERE id = %s", (f["report"]["id"],)).fetchone()["data"]
+        try:
+            found = orderreport.read(bytes(data))
+        except ValueError:                             # a sales report our team uploaded in its own format
+            raise ApiError(415, "download_only", "This report can only be downloaded.")
+        return {"id": f["report"]["id"], "shared_at": f["report"]["uploaded_at"], **found}
+
+    @app.post("/api/filings/decision")
+    async def decide_calculation(request: Request, background: BackgroundTasks, user=Depends(current_user)):
+        """Approve a calculation or report an issue with it. Kept for good, against the exact file."""
+        data = await body(request)
+        decision, comment = str(data.get("decision", "")), str(data.get("comment") or "").strip()[:2000]
+        if decision not in ("approved", "issue"):
+            raise ApiError(400, "bad_request", "Approve the calculation or tell us what looks wrong.")
+        if decision == "issue" and not comment:
+            raise ApiError(400, "bad_request", "Tell us what looks wrong, so our team can check it.")
+        with connect() as conn:
+            row, f = filing_from(conn, user, data)
+            conn.execute("SELECT 1 FROM tenants WHERE id = %s FOR UPDATE", (row["id"],))
+            row, f = filing_from(conn, user, data)
+            calc = f["calculation"]
+            if f["status"] == "filed":
+                raise ApiError(409, "filed", "This return is already filed. Please contact our team about it.")
+            if not calc:
+                raise ApiError(409, "no_calculation", "No calculation has been shared for this period yet.")
+            if str(data.get("file_id", "")) != calc["id"]:
+                raise ApiError(409, "newer_file", "A newer calculation has been shared. Open that one first.")
+            digest = conn.execute("SELECT encode(sha256(data), 'hex') AS h FROM tenant_returns WHERE id = %s", (calc["id"],)).fetchone()["h"]
+            conn.execute(
+                """INSERT INTO filing_decisions (tenant_id, code, period_from, file_id, filename, file_sha256, decision, comment, by_user, by_email, by_staff)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (row["id"], f["code"], f["period_from"], calc["id"], calc["filename"], digest, decision, comment or None,
+                 user["id"], user["email"], user["is_staff"]))
+            audit(conn, user["id"], f"filing.calculation_{decision}", tenant=str(row["id"]), code=f["code"],
+                  period_from=f["period_from"], file_id=calc["id"])
+            if not user["is_staff"]:
+                what = "Calculation approved" if decision == "approved" else "Issue with a calculation"
+                tell_team(background, f"{what}: {filing_title(row, f)}",
+                          f"{what} by {user['email']}.\n{filing_title(row, f)}\nFile: {calc['filename']}" + (f"\nComment: {comment}" if comment else ""))
+            return filings_reply(conn, user, row)
+
+    @app.post("/api/filings/receipt")
+    async def upload_receipt(request: Request, background: BackgroundTasks, user=Depends(current_user)):
+        """The client's proof of payment. Our team still checks it before filing is instructed."""
+        data = await body(request)
+        filename, content_type, content = read_file(data)
+        with connect() as conn:
+            row, f = filing_from(conn, user, data)
+            steps = {s["key"]: s for s in f["steps"]}
+            if f["status"] == "filed" or "funds" not in steps:
+                raise ApiError(409, "filed", "This return does not need a payment receipt now.")
+            if not steps["calc_approved"]["done"]:
+                raise ApiError(409, "not_approved", "Approve the calculation before sending the payment receipt.")
+            if not user["is_staff"]:
+                sent = conn.execute("SELECT count(*) AS n FROM tenant_returns WHERE tenant_id = %s AND uploaded_by = %s "
+                                    "AND uploaded_at > now() - interval '1 day'", (row["id"], user["id"])).fetchone()["n"]
+                if sent >= 30:
+                    raise ApiError(429, "too_many", "That is a lot of files for one day. Please contact our team.")
+            store_file(conn, user, row["id"], f, "payment", filename, content_type, content)
+            if not user["is_staff"]:
+                tell_team(background, f"Payment receipt uploaded: {filing_title(row, f)}",
+                          f"{user['email']} uploaded a payment receipt.\n{filing_title(row, f)}\nFile: {filename}\nPlease check it before filing is instructed.")
+            return filings_reply(conn, user, row)
+
+    @app.post("/api/admin/filings/notify")
+    async def notify_client(request: Request, background: BackgroundTasks, user=Depends(staff_user)):
+        """Email the client's logins that something is waiting for them. Only ever sent when staff ask for it."""
+        data = await body(request)
+        what = str(data.get("what", ""))
+        if what not in ("report", "calculation"):
+            raise ApiError(400, "bad_request", "Choose what to tell the client about.")
+        if not settings.resend_api_key:
+            raise ApiError(400, "no_email", "Email is not set up on this portal.")
+        with connect() as conn:
+            row, f = filing_from(conn, user, data)
+            if not f[what] or f["status"] == "filed":
+                raise ApiError(409, "nothing_shared", "There is nothing waiting for the client on this filing.")
+            people = [r["email"] for r in conn.execute(
+                "SELECT u.email FROM tenant_members m JOIN users u ON u.id = m.user_id "
+                "WHERE m.tenant_id = %s AND NOT u.disabled AND NOT u.is_staff ORDER BY u.email", (row["id"],))]
+            if not people:
+                raise ApiError(400, "no_logins", "This client has no logins to email yet.")
+            origin = (request.headers.get("origin") or "").rstrip("/")
+            link = origin if origin in settings.origins else settings.origins[0]
+            period = f"{f['name']}, {date.fromisoformat(f['period_from']):%d %b %Y} to {date.fromisoformat(f['period_to']):%d %b %Y}"
+            if what == "report":
+                subject, line = f"Your order report is ready: {f['name']}", "The order report is ready for you to check against Shopify."
+            else:
+                subject, line = f"Your calculation is ready to approve: {f['name']}", "The tax calculation is ready. Please download it, then approve it or tell us what looks wrong."
+            text = f"Hi,\n\n{line}\n\nReturn: {period}\n\nSign in and open Filings: {link}\n\nThe Taxcart team"
+            html = (f"<p>Hi,</p><p>{escape(line)}</p><p>Return: <strong>{escape(period)}</strong></p>"
+                    f'<p><a href="{link}">Sign in and open Filings</a></p><p>The Taxcart team</p>')
+            for email in people:
+                background.add_task(mailer.send, settings, email, subject, text, html)
+            audit(conn, user["id"], "filing.client_emailed", tenant=str(row["id"]), code=f["code"], period_from=f["period_from"], what=what, to=len(people))
+            return filings_reply(conn, user, row, emailed=people)
 
     @app.get("/api/admin/filings/due")
     def filings_due(user=Depends(staff_user)):
@@ -556,21 +771,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                 raise ApiError(400, "bad_request", "The period must end after it starts and be a year or less.")
         if kind == "return" and not (country and period_from):
             raise ApiError(400, "bad_request", "A filed return needs its country and period.")
-        filename = clean_filename(str(data.get("filename", "")))
-        ext = Path(filename).suffix.lower()
-        if not filename or len(filename) > 200 or ext not in RETURN_TYPES:
-            raise ApiError(400, "bad_request", "That file type is not accepted. Use PDF, Excel, Word, CSV, an image, an email or a zip file.")
-        try:
-            content = base64.b64decode(str(data.get("content", "")), validate=True)
-        except ValueError:
-            raise ApiError(400, "bad_request", "The file could not be read.")
-        if not content:
-            raise ApiError(400, "bad_request", "The file is empty.")
-        if len(content) > MAX_RETURN_BYTES:
-            raise ApiError(400, "bad_request", "The file is larger than 10 MB.")
-        content_type, magic = RETURN_TYPES[ext]
-        if magic and not content.startswith(magic):
-            raise ApiError(400, "bad_request", f"That file does not look like a {ext[1:].upper()} file.")
+        filename, content_type, content = read_file(data)
         label = str(data.get("label") or "").strip()[:120] or filename
         with connect() as conn:
             tenant_detail(conn, tenant_id)
@@ -590,6 +791,10 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             audit(conn, user["id"], "return.uploaded", tenant=tenant_id, return_id=new_id, kind=kind, country=country,
                   visible=visible, period_from=period_from and period_from.isoformat(), period_to=period_to and period_to.isoformat())
             return {"id": new_id, "returns": return_rows(conn, tenant_id, True)}
+
+    def keep_decided(conn, return_id):
+        if conn.execute("SELECT 1 FROM filing_decisions WHERE file_id = %s LIMIT 1", (return_id,)).fetchone():
+            raise ApiError(409, "decided", "The client has already responded to this calculation, so it is kept as a record. Upload a corrected version instead.")
 
     @app.put("/api/admin/returns/{return_id}")
     async def update_return(return_id: str, request: Request, user=Depends(staff_user)):
@@ -625,6 +830,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         if not sets:
             raise ApiError(400, "bad_request", "Nothing to change.")
         with connect() as conn:
+            keep_decided(conn, return_id)
             row = conn.execute(f"UPDATE tenant_returns SET {', '.join(sets)} WHERE id = %s RETURNING tenant_id",
                                (*args, return_id)).fetchone()
             if not row:
@@ -636,6 +842,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
     def delete_return(return_id: str, user=Depends(staff_user)):
         return_id = valid_uuid(return_id)
         with connect() as conn:
+            keep_decided(conn, return_id)
             row = conn.execute("DELETE FROM tenant_returns WHERE id = %s RETURNING tenant_id", (return_id,)).fetchone()
             if not row:
                 raise ApiError(404, "not_found", "We could not find that file.")

@@ -28,6 +28,7 @@ class Settings:
     reset_password: str = ""
     resend_api_key: str = ""
     mail_from: str = "Taxcart <no-reply@taxcart.com.au>"
+    team_email: str = ""          # told when a client approves, reports an issue or pays
 
 
 def load():
@@ -50,4 +51,5 @@ def load():
         reset_password=os.environ.get("STAFF_RESET_PASSWORD", ""),
         resend_api_key=os.environ.get("RESEND_API_KEY", "").strip(),
         mail_from=os.environ.get("MAIL_FROM", "").strip() or "Taxcart <no-reply@taxcart.com.au>",
+        team_email=os.environ.get("TEAM_EMAIL", "consulting@taxcart.com.au").strip(),
     )
