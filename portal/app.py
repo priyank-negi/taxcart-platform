@@ -2,6 +2,7 @@
 import base64
 from html import escape
 import hashlib
+import hmac
 import json
 import logging
 import re
@@ -16,7 +17,7 @@ from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import UniqueViolation
 
-from . import config, db, engine, filings, mailer, orderreport, security
+from . import config, crm, db, engine, filings, mailer, orderreport, security
 
 logger = logging.getLogger("portal")
 COOKIE = "tc_session"
@@ -690,6 +691,28 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             audit(conn, user["id"], "filing.client_emailed", tenant=str(row["id"]), code=f["code"], period_from=f["period_from"], what=what, to=len(people))
             return filings_reply(conn, user, row, emailed=people)
 
+    # ------------------------------------------------------------ the CRM
+    @app.post("/api/crm/sync")
+    async def crm_sync(request: Request):
+        """Called by the CRM with its services; answers with where each linked client's filings are up to."""
+        key = request.headers.get("x-crm-key", "")
+        if not settings.crm_sync_key or not hmac.compare_digest(key.encode(), settings.crm_sync_key.encode()):
+            raise ApiError(404, "not_found", "Not found.")
+        data = await body(request)
+        with connect() as conn:
+            if "services" in data:
+                services = crm.clean_services(data["services"])
+                if services:                           # an empty list is more likely a fault than no clients at all
+                    conn.execute("DELETE FROM crm_services")
+                    for x in services[:5000]:
+                        conn.execute("INSERT INTO crm_services (account_id, jurisdiction, frequency, registration_date) VALUES (%s, %s, %s, %s)",
+                                     (x["account"], x["jurisdiction"], x["frequency"], x["registration_date"]))
+            out = []
+            for t in conn.execute("SELECT id, eu_scheme, crm_account_id FROM tenants WHERE crm_account_id IS NOT NULL ORDER BY name").fetchall():
+                out += crm.export(t["crm_account_id"], filing_schedule(conn, t["id"], t["eu_scheme"], False))
+            audit(conn, None, "crm.synced", filings=len(out))
+        return {"filings": out}
+
     @app.get("/api/admin/filings/due")
     def filings_due(user=Depends(staff_user)):
         """Every client's returns that are waiting on something, or due this month, for the team."""
@@ -851,7 +874,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
 
     # ------------------------------------------------------------ staff: clients
     def tenant_detail(conn, tenant_id):
-        t = conn.execute("SELECT id::text AS id, name, eu_scheme FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
+        t = conn.execute("SELECT id::text AS id, name, eu_scheme, crm_account_id FROM tenants WHERE id = %s", (tenant_id,)).fetchone()
         if not t:
             raise ApiError(404, "not_found", "We could not find that company.")
         source = conn.execute("SELECT ref FROM tenant_sources WHERE tenant_id = %s AND kind = 'shopify'", (tenant_id,)).fetchone()
@@ -864,6 +887,12 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
             """SELECT u.id::text AS id, u.email, u.disabled, u.must_change_password, u.last_login_at
                FROM tenant_members m JOIN users u ON u.id = m.user_id
                WHERE m.tenant_id = %s ORDER BY u.email""", (tenant_id,)).fetchall()
+        t["crm_differences"], t["crm_seen_at"] = [], None
+        services = t["crm_account_id"] and conn.execute(
+            "SELECT jurisdiction, frequency, registration_date, seen_at FROM crm_services WHERE account_id = %s ORDER BY jurisdiction",
+            (t["crm_account_id"],)).fetchall()
+        if services:
+            t["crm_differences"], t["crm_seen_at"] = crm.differences(t["countries"], t["eu_scheme"], services), services[0]["seen_at"]
         return t
 
     def valid_uuid(value):
@@ -903,6 +932,13 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                 if scheme and scheme not in ("ioss", "oss", "both"):
                     raise ApiError(400, "bad_request", "Choose IOSS, OSS or both for the EU scheme.")
                 conn.execute("UPDATE tenants SET eu_scheme = %s WHERE id = %s", (scheme, tenant_id))
+            if "crm_account" in data:
+                account = crm.account_id(data["crm_account"])
+                if str(data["crm_account"] or "").strip() and not account:
+                    raise ApiError(400, "bad_request", "Paste the link to the client's account in the CRM.")
+                if account and conn.execute("SELECT 1 FROM tenants WHERE crm_account_id = %s AND id <> %s", (account, tenant_id)).fetchone():
+                    raise ApiError(400, "bad_request", "That CRM account is already linked to another client here.")
+                conn.execute("UPDATE tenants SET crm_account_id = %s WHERE id = %s", (account, tenant_id))
             if "shop_domain" in data:
                 shop = str(data["shop_domain"] or "").strip().lower()
                 shop = re.sub(r"^https?://", "", shop).strip("/")
@@ -954,7 +990,7 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
                 for row in rows:
                     conn.execute("INSERT INTO tenant_countries (tenant_id, country, split_by_region, filing_currency, vat_included_rate, filing_frequency, registered_regions, registered_from) "
                                  "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)", row)
-            audit(conn, user["id"], "tenant.updated", tenant=tenant_id, fields=sorted(k for k in data if k in ("name", "shop_domain", "countries")))
+            audit(conn, user["id"], "tenant.updated", tenant=tenant_id, fields=sorted(k for k in data if k in ("name", "shop_domain", "countries", "crm_account")))
             return {"tenant": tenant_detail(conn, tenant_id)}
 
     @app.post("/api/admin/tenants/{tenant_id}/users")

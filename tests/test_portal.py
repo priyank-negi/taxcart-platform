@@ -62,7 +62,7 @@ SUMMARY = {
 
 
 class Portal:
-    def __init__(self, resend_api_key=""):
+    def __init__(self, resend_api_key="", crm_sync_key=""):
         with psycopg.connect(DB) as conn:
             conn.execute("DROP SCHEMA public CASCADE; CREATE SCHEMA public")
         self.engine_calls = []
@@ -70,7 +70,7 @@ class Portal:
         settings = config.Settings(
             database_url=DB, engine_url="http://engine.invalid", engine_key="k", origins=("http://localhost",),
             session_days=7, cookie_secure=False, bootstrap_email=ADMIN[0], bootstrap_password=ADMIN[1],
-            resend_api_key=resend_api_key, team_email="team@taxcart.test")
+            resend_api_key=resend_api_key, crm_sync_key=crm_sync_key, team_email="team@taxcart.test")
 
         def fake_fetch(_settings, shop, date_from, date_to, countries, split, filing=None, included=None):
             self.engine_calls.append((shop, date_from, date_to, countries, split, filing))
@@ -911,3 +911,66 @@ def test_client_is_emailed_only_when_staff_ask(monkeypatch):
     r = staff.post("/api/admin/filings/notify", json={**ref, "what": "calculation"}, headers=H)
     assert r.status_code == 200 and r.json()["emailed"] == ["owner@acme.test"]
     assert len(sent) == before + 1 and "approve" in sent[-1][1] and "\u2014" not in sent[-1][2]
+
+
+CRM = {**H, "X-CRM-Key": "secret"}
+LINK = "https://crm.zoho.com.au/crm/org1/tab/Accounts/114152000000724058?pfrom=gsearch"
+
+
+def test_crm_link_is_off_without_a_key_and_refuses_a_wrong_one(portal):
+    assert portal.client().post("/api/crm/sync", json={}, headers=CRM).status_code == 404
+    assert portal.client().post("/api/crm/sync", json={}, headers={**H, "X-CRM-Key": ""}).status_code == 404
+    on = Portal(crm_sync_key="secret")
+    assert on.client().post("/api/crm/sync", json={}, headers={**H, "X-CRM-Key": "nope"}).status_code == 404
+    assert on.client().post("/api/crm/sync", json={}, headers=CRM).json() == {"filings": []}
+
+
+def test_crm_gets_the_status_of_linked_clients_only():
+    portal = Portal(crm_sync_key="secret")
+    staff, crm = portal.staff(), portal.client()
+    tid, ref, filing, calc = _gb(staff)
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    sync = lambda **b: crm.post("/api/crm/sync", json=b, headers=CRM).json()["filings"]
+    assert sync() == []
+    assert staff.put(f"/api/admin/tenants/{tid}", json={"crm_account": "not a link"}, headers=H).status_code == 400
+    r = staff.put(f"/api/admin/tenants/{tid}", json={"crm_account": LINK}, headers=H)
+    assert r.json()["tenant"]["crm_account_id"] == "114152000000724058"
+    other = make_tenant(staff, name="Beta", shop="shop-b.myshopify.com")
+    assert staff.put(f"/api/admin/tenants/{other}", json={"crm_account": LINK}, headers=H).status_code == 400
+    row = lambda: next(f for f in sync() if f["period_end"] == "September 2026")
+    f = row()
+    assert (f["account"], f["jurisdiction"], f["tracked"], f["filed"]) == ("114152000000724058", "UK", False, False)
+    fid = calc("calc.pdf")
+    owner.post("/api/filings/decision", json={**ref, "decision": "issue", "file_id": fid, "comment": "x"}, headers=H)
+    assert (row()["stage"], row()["waiting_on"]) == ("Issue raised by client", "Our team")
+    fid = calc("calc2.pdf")
+    owner.post("/api/filings/decision", json={**ref, "decision": "approved", "file_id": fid}, headers=H)
+    f = row()
+    assert f["tracked"] and not f["filed"] and len(f["approved_on"]) == 10 and not f["receipt_received"]
+    staff.post(f"/api/admin/tenants/{tid}/returns", headers=H, json={"country": "GB", "period_from": "2026-08-01",
+               "period_to": "2026-09-30", "filename": "UK.pdf", "content": _b64.b64encode(PDF).decode()})
+    assert (row()["filed"], row()["stage"]) == (True, "Filed")
+    # A period still running is never sent.
+    running = [f for f in staff.get(f"/api/filings?tenant={tid}").json()["filings"] if f["status"] == "open"]
+    assert running and len(sync()) == len(staff.get(f"/api/filings?tenant={tid}").json()["filings"]) - len(running)
+
+
+def test_crm_differences_are_shown_and_never_applied():
+    portal = Portal(crm_sync_key="secret")
+    staff, crm = portal.staff(), portal.client()
+    tid, *_ = _gb(staff)
+    staff.put(f"/api/admin/tenants/{tid}", json={"crm_account": LINK}, headers=H)
+    acc = "114152000000724058"
+    crm.post("/api/crm/sync", headers=CRM, json={"services": [
+        {"account": acc, "jurisdiction": "UK", "frequency": "Monthly", "registration_date": "2026-06-01"},
+        {"account": acc, "jurisdiction": "New Zealand", "frequency": "Quarterly", "registration_date": None}]})
+    detail = lambda: next(t for t in staff.get("/api/admin/tenants").json()["tenants"] if t["id"] == tid)
+    d = detail()
+    assert d["crm_differences"] == [
+        "New Zealand: in the CRM, but no filing is set up in the portal.",
+        "UK: filed monthly in the CRM, quarterly in the portal.",
+        "UK: registered 01 Jun 2026 in the CRM, first period starts 01 Aug 2026 in the portal."]
+    assert [c["registered_from"] for c in d["countries"]] == ["2026-08-01"]
+    # An empty answer from the CRM does not wipe what we knew.
+    crm.post("/api/crm/sync", headers=CRM, json={"services": []})
+    assert len(detail()["crm_differences"]) == 3

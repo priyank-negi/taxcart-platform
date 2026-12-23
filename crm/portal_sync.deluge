@@ -1,0 +1,126 @@
+string standalone.portal_sync(string mode)
+{
+// Copies filing progress from the client portal onto Filing Obligations, and sends the portal our services to compare.
+// mode "live" writes. Anything else is a trial run: it only lists what it would change.
+// Only touches clients linked in the portal. Needs the org variable portal_sync_key.
+live = mode == "live";
+today = zoho.currentdate;
+services = List();
+for each  p in {1,2,3,4,5}
+{
+	page = zoho.crm.searchRecords("Client_Services","((Service_Status:equals:Active)or(Service_Status:equals:Confirmed))",p,200);
+	if(page == null || page.size() == 0)
+	{
+		break;
+	}
+	for each  s in page
+	{
+		if(s.get("Account") != null && ifnull(s.get("Service_Type"),"").contains("filing"))
+		{
+			m = Map();
+			m.put("account",s.get("Account").get("id").toString());
+			m.put("jurisdiction",ifnull(s.get("Jurisdiction"),""));
+			m.put("frequency",ifnull(s.get("Filing_Frequency"),""));
+			m.put("registration_date",ifnull(s.get("Registration_Date"),""));
+			services.add(m);
+		}
+	}
+	if(page.size() < 200)
+	{
+		break;
+	}
+}
+h = Map();
+h.put("X-CRM-Key",zoho.crm.getOrgVariable("portal_sync_key"));
+h.put("X-Requested-With","taxcart");
+h.put("Content-Type","application/json");
+b = Map();
+b.put("services",services);
+resp = invokeurl
+[
+	url :"https://my.taxcart.com.au/api/crm/sync"
+	type :POST
+	parameters:b.toString()
+	headers:h
+];
+if(resp == null || resp.get("filings") == null)
+{
+	return "Portal did not answer. Nothing changed.";
+}
+accounts = Map();
+for each  f in resp.get("filings")
+{
+	k = f.get("jurisdiction") + "|" + f.get("period_end");
+	a = ifnull(accounts.get(f.get("account")),Map());
+	a.put(k,f);
+	accounts.put(f.get("account"),a);
+}
+changes = List();
+fails = 0;
+for each  acc in accounts.keys()
+{
+	wanted = accounts.get(acc);
+	for each  p2 in {1,2,3}
+	{
+		recs = zoho.crm.getRelatedRecords("Filing_Obligations","Accounts",acc.toLong(),p2,200);
+		if(recs == null || recs.size() == 0)
+		{
+			break;
+		}
+		for each  r in recs
+		{
+			label = ifnull(r.get("Return_Filing_Period"),"");
+			if(label.contains(" - "))
+			{
+				label = label.subString(label.lastIndexOf(" - ") + 3);
+			}
+			f = wanted.get(ifnull(r.get("Jurisdiction"),"") + "|" + label.trim());
+			if(f == null || f.get("tracked") != true || r.get("Status") == "Cancelled")
+			{
+				continue;
+			}
+			status = "Pending";
+			if(f.get("filed") == true)
+			{
+				status = "Filed";
+			}
+			else if(r.get("Due_Date") != null && r.get("Due_Date").toDate("yyyy-MM-dd") < today)
+			{
+				status = "Overdue";
+			}
+			u = Map();
+			u.put("Status",status);
+			u.put("Portal_Stage",f.get("stage"));
+			u.put("Waiting_On",f.get("waiting_on"));
+			u.put("Receipt_Received",f.get("receipt_received"));
+			u.put("Portal_Checked_On",today.toString("yyyy-MM-dd"));
+			if(f.get("approved_on") != "")
+			{
+				u.put("Calculation_Approved_On",f.get("approved_on"));
+			}
+			if(r.get("Status") != status || ifnull(r.get("Portal_Stage"),"") != f.get("stage"))
+			{
+				changes.add(r.get("Name") + ": " + r.get("Status") + " -> " + status + " (" + f.get("stage") + ")");
+			}
+			if(live)
+			{
+				res = zoho.crm.updateRecord("Filing_Obligations",r.get("id").toLong(),u,{"trigger":List()});
+				if(res.get("id") == null)
+				{
+					fails = fails + 1;
+				}
+			}
+		}
+		if(recs.size() < 200)
+		{
+			break;
+		}
+	}
+}
+word = "TRIAL RUN, nothing written. ";
+if(live)
+{
+	word = "";
+}
+return word + "Services sent " + services.size() + " | changes " + changes.size() + " | failures " + fails + " | " + changes.toString("; ");
+}

@@ -300,7 +300,7 @@ async function loadReport() {
   paintMain();
 }
 
-const draftOf = (t) => ({ name: t.name, shop_domain: t.shop_domain ?? '', eu_scheme: t.eu_scheme ?? '', countries: t.countries.map((c) => ({ ...c })) });
+const draftOf = (t) => ({ name: t.name, shop_domain: t.shop_domain ?? '', eu_scheme: t.eu_scheme ?? '', crm_account: t.crm_account_id ?? '', countries: t.countries.map((c) => ({ ...c })) });
 
 function putTenant(t, keepDraft = false) {
   const a = state.admin;
@@ -375,6 +375,8 @@ function syncDraft(tenantId) {
   if (d && name && shop) { d.name = name.value; d.shop_domain = shop.value; }
   const scheme = document.getElementById(`scheme-${tenantId}`);
   if (d && scheme) d.eu_scheme = scheme.value;
+  const crm = document.getElementById(`crm-${tenantId}`);
+  if (d && crm) d.crm_account = crm.value;
   if (d) {
     document.querySelectorAll(`[data-action="set-included"][data-tenant="${tenantId}"]`).forEach((el) => {
       const c = d.countries[Number(el.dataset.index)];
@@ -729,7 +731,7 @@ root.addEventListener('click', async (ev) => {
   } else if (a === 'save-tenant') {
     const d = admin.drafts[id];
     try {
-      const { tenant } = await api.admin.updateTenant(id, { name: d.name, shop_domain: d.shop_domain, eu_scheme: d.eu_scheme || null, countries: d.countries });
+      const { tenant } = await api.admin.updateTenant(id, { name: d.name, shop_domain: d.shop_domain, eu_scheme: d.eu_scheme || null, crm_account: d.crm_account, countries: d.countries });
       putTenant(tenant); notify(id, 'Saved.'); refreshSession();
     } catch (e) { notify(id, e.message, { error: true }); }
   } else if (a === 'reset-user') {

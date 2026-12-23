@@ -442,8 +442,10 @@ export function clientCard(t, draft, options, notice) {
       <div class="form-grid">
         <div><label class="field-label" for="name-${id}">Company name</label><input class="text-input" id="name-${id}" value="${esc(draft.name)}" maxlength="120"></div>
         <div><label class="field-label" for="shop-${id}">Shopify store</label><input class="text-input" id="shop-${id}" value="${esc(draft.shop_domain)}" placeholder="store-name.myshopify.com" autocomplete="off"></div>
+        <div><label class="field-label" for="crm-${id}">CRM account</label><input class="text-input" id="crm-${id}" value="${esc(draft.crm_account ?? '')}" placeholder="Paste the link to their CRM account" autocomplete="off"></div>
         ${draft.countries.some((c) => EU_SET.has(c.country)) ? `<div><label class="field-label" for="scheme-${id}">EU scheme</label><select class="filter-select" id="scheme-${id}"><option value="" ${draft.eu_scheme ? '' : 'selected'}>Not set</option>${EU_SCHEMES.map(([k, label]) => `<option value="${k}" ${draft.eu_scheme === k ? 'selected' : ''}>${label}</option>`).join('')}</select></div>` : ''}
       </div>
+      ${t.crm_differences?.length ? `<div class="crm-diff" role="note"><strong>The CRM and the portal don't match</strong><ul>${t.crm_differences.map((x) => `<li>${esc(x)}</li>`).join('')}</ul><span class="muted">Checked ${esc(formatDate(String(t.crm_seen_at).slice(0, 10)))}. Correct whichever side is wrong.</span></div>` : ''}
       <div class="field-label">Countries in this client's report</div>
       <div class="country-list">${countries || '<div class="muted">No countries chosen yet.</div>'}</div>
       <div class="inline-form">${select}<button class="btn-inline" data-action="add-country" data-tenant="${id}">Add country</button></div>

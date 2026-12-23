@@ -90,6 +90,15 @@ SCHEMA = [
 
 # Columns added after the tables first shipped.
 ADDED_COLUMNS = [
+    # The client's account in the CRM, and what the CRM last said about their services.
+    "ALTER TABLE tenants ADD COLUMN IF NOT EXISTS crm_account_id TEXT",
+    "CREATE UNIQUE INDEX IF NOT EXISTS tenants_crm_account ON tenants (crm_account_id)",
+    """CREATE TABLE IF NOT EXISTS crm_services (
+      account_id TEXT NOT NULL,
+      jurisdiction TEXT NOT NULL,
+      frequency TEXT NOT NULL,
+      registration_date DATE,
+      seen_at TIMESTAMPTZ NOT NULL DEFAULT now())""",
     # The currency the country's return is filed in. NULL means the store's own currency.
     "ALTER TABLE tenant_countries ADD COLUMN IF NOT EXISTS filing_currency CHAR(3)",
     # Percent VAT included in prices when Shopify charges none (e.g. 21.00); NULL = use what Shopify charged.
