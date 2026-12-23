@@ -495,7 +495,9 @@ export function guessFromFileName(name) {
           : /return|IOSS|\bOSS\b|VAT|GST/i.test(n) && ext === 'pdf' ? 'return' : 'other';
   const country = /IOSS|\bOSS\b/i.test(n) ? 'EU' : /\bNZ\b|New Zealand/i.test(n) ? 'NZ' : /\bUK\b|\bGB\b|United Kingdom/i.test(n) ? 'GB'
     : /\bUS\b|United States|sales tax/i.test(n) ? 'US' : /\bNL\b|Netherlands/i.test(n) ? 'NL' : /\bDE\b|Germany/i.test(n) ? 'DE' : '';
-  let m = /(20\d\d)\D{1,3}(\d{1,2})\D{1,6}(20\d\d)\D{1,3}(\d{1,2})\b/.exec(n);           // 2026 08 - 2026 09
+  let m = /(20\d\d)-(\d{2})-(\d{2})\s*(?:to|-|–)?\s*(20\d\d)-(\d{2})-(\d{2})/i.exec(name);   // 2026-08-01 to 2026-09-30
+  if (m) return { kind, country, from: `${m[1]}-${m[2]}-${m[3]}`, to: `${m[4]}-${m[5]}-${m[6]}` };
+  m = /(20\d\d)\D{1,3}(\d{1,2})\D{1,6}(20\d\d)\D{1,3}(\d{1,2})\b/.exec(n);           // 2026 08 - 2026 09
   if (m && +m[2] <= 12 && +m[4] <= 12) return { kind, country, from: `${m[1]}-${pad(m[2])}-01`, to: monthEnd(+m[3], +m[4]) };
   m = /(20\d\d)\s*Q([1-4])/i.exec(n);
   if (m) return { kind, country, from: `${m[1]}-${pad(+m[2] * 3 - 2)}-01`, to: monthEnd(+m[1], +m[2] * 3) };
@@ -506,12 +508,15 @@ export function guessFromFileName(name) {
 
 const fileSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
 
-function uploadCard(countries, pending, busy, notice) {
+function uploadCard(countries, pending, busy, notice, client = '') {
+  // A file named for another client is the easiest mistake to make here, so flag it on the row.
+  const word = (client.toLowerCase().match(/[a-z0-9]{3,}/) ?? [''])[0];
+  const mismatch = (name) => word && !name.toLowerCase().replace(/[^a-z0-9]/g, '').includes(client.toLowerCase().replace(/[^a-z0-9]/g, '')) && !name.toLowerCase().includes(word);
   const msg = notice?.text ? `<div class="${notice.error ? 'form-error' : 'form-info'} spaced" role="status">${esc(notice.text)}</div>` : '';
   const opt = (list, value) => list.map(([k, label]) => `<option value="${esc(k)}" ${k === value ? 'selected' : ''}>${esc(label)}</option>`).join('');
   const countryList = [['', 'No country'], ...countries.map((c) => [c.code, c.name])];
   const rows = pending.map((p, i) => `<tr>
-    ${td('File', `<strong>${esc(p.name)}</strong> <span class="muted">${esc(fileSize(p.size))}</span>${p.error ? `<div class="form-error">${esc(p.error)}</div>` : ''}`)}
+    ${td('File', `<strong>${esc(p.name)}</strong> <span class="muted">${esc(fileSize(p.size))}</span>${p.error ? `<div class="form-error">${esc(p.error)}</div>` : ''}${mismatch(p.name) ? `<div class="form-error">This file name doesn't mention ${esc(client)}. Check the client picked at the top left.</div>` : ''}`)}
     ${td('Type', `<select class="filter-select" data-pending="${i}" data-field="kind" aria-label="Type of ${esc(p.name)}">${opt(DOC_KINDS, p.kind)}</select>`)}
     ${td('Country', `<select class="filter-select" data-pending="${i}" data-field="country" aria-label="Country for ${esc(p.name)}">${opt(countryList, p.country)}</select>`)}
     ${td('Period', `<input class="filter-select" type="date" data-pending="${i}" data-field="from" value="${esc(p.from)}" aria-label="Period start"> <input class="filter-select" type="date" data-pending="${i}" data-field="to" value="${esc(p.to)}" aria-label="Period end">`)}
@@ -521,7 +526,7 @@ function uploadCard(countries, pending, busy, notice) {
     ? `<div class="table-card review-table"><table class="data"><thead><tr><th>File</th><th>Type</th><th>Country</th><th>Period</th><th>Client sees it</th><th class="right"></th></tr></thead><tbody>${rows}</tbody></table></div>
        <div class="inline-form spaced"><button class="btn-inline" data-action="upload-pending" ${busy ? 'disabled' : ''}>${busy ? 'Uploading…' : `Upload ${pending.length} ${pending.length === 1 ? 'file' : 'files'}`}</button><button class="link-btn" data-action="clear-pending" ${busy ? 'disabled' : ''}>Clear</button></div>`
     : '';
-  return `<section class="card add-client"><div class="field-label">Add files for this client</div>
+  return `<section class="card add-client"><div class="field-label">Add files for <span class="client-name">${esc(client || 'this client')}</span></div>
     <div class="muted">Pick as many files as you like: filed returns, payment confirmations, working papers, emails. We fill in the type, country and period from each file name, so check them before uploading. Filed returns, payments and registration documents are shared with the client; everything else stays with the team unless you tick "Client sees it".</div>
     <div class="inline-form spaced"><input class="text-input" type="file" id="doc-files" multiple accept=".pdf,.xlsx,.xls,.csv,.docx,.doc,.png,.jpg,.jpeg,.eml,.msg,.txt,.zip" aria-label="Choose files"></div>
     ${table}${msg}</section>`;
@@ -583,7 +588,7 @@ export function returnsPage(data, { staff = false, notice = null, busy = false, 
   const listCard = `<section class="card list-card">${cardHead(ICONS.sales, 'Returns and documents', staff ? 'Pick a return, then the period. "Team only" files are never shown to the client.' : 'Pick a return, then download the period you need')}
     ${tabs}${rows ? `<div class="table-card"><table class="data doc-table"><thead><tr><th>Period</th><th>Documents</th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<div class="card-body-note">${staff ? 'No files uploaded for this client yet.' : 'Your filed returns will appear here once they are lodged.'}</div>`}</section>`;
-  return scheduleCard + (staff ? uploadCard(countries, pending, busy, notice) : '') + listCard;
+  return scheduleCard + (staff ? uploadCard(countries, pending, busy, notice, data.tenant?.name ?? '') : '') + listCard;
 }
 
 /* ---------------------------------------------------------------- staff review: order by order */
