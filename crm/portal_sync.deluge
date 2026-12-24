@@ -31,7 +31,7 @@ for each  p in {1,2,3,4,5}
 	}
 }
 h = Map();
-h.put("X-CRM-Key",zoho.crm.getOrgVariable("portal_sync_key"));
+h.put("X-CRM-Key",ifnull(zoho.crm.getOrgVariable("portal_sync_key"),""));
 h.put("X-Requested-With","taxcart");
 h.put("Content-Type","application/json");
 b = Map();
@@ -62,7 +62,7 @@ for each  acc in accounts.keys()
 	wanted = accounts.get(acc);
 	for each  p2 in {1,2,3}
 	{
-		recs = zoho.crm.getRelatedRecords("Filing_Obligations","Accounts",acc.toLong(),p2,200);
+		recs = zoho.crm.searchRecords("Filing_Obligations","(Account:equals:" + acc + ")",p2,200);
 		if(recs == null || recs.size() == 0)
 		{
 			break;
