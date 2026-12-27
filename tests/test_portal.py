@@ -974,3 +974,17 @@ def test_crm_differences_are_shown_and_never_applied():
     # An empty answer from the CRM does not wipe what we knew.
     crm.post("/api/crm/sync", headers=CRM, json={"services": []})
     assert len(detail()["crm_differences"]) == 3
+
+
+def test_staff_preview_shows_exactly_what_the_client_gets(portal):
+    staff = portal.staff()
+    tid, ref, filing, calc = _gb(staff)
+    owner = portal.client_login(staff, tid, "owner@acme.test")
+    fid = calc("calc.pdf")
+    staff.post("/api/filings/decision", json={**ref, "decision": "approved", "file_id": fid}, headers=H)
+    preview = staff.get(f"/api/filings?tenant={tid}&as_client=true").json()
+    assert preview == owner.get(f"/api/filings?tenant={tid}").json()
+    assert not any(s["key"] in ("to_vendor", "instruct", "followup") for f in preview["filings"] for s in f["steps"])
+    assert any(s["key"] == "to_vendor" for f in staff.get(f"/api/filings?tenant={tid}").json()["filings"] for s in f["steps"])
+    # A client cannot use the switch the other way to see team steps.
+    assert owner.get(f"/api/filings?tenant={tid}&as_client=false").json() == preview

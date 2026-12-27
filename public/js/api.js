@@ -61,7 +61,7 @@ export function createApi({ fetch: fetchImpl = globalThis.fetch?.bind(globalThis
     session: () => call('/api/session'),
     salesTax: ({ tenant, from, to }) => call(`/api/reports/sales-tax?${qs({ tenant, date_from: from, date_to: to })}`),
     orders: ({ tenant, from, to }) => call(`/api/reports/orders?${qs({ tenant, date_from: from, date_to: to })}`),
-    filings: (tenant) => call(`/api/filings?${qs({ tenant })}`),
+    filings: (tenant, asClient = false) => call(`/api/filings?${qs(asClient ? { tenant, as_client: 'true' } : { tenant })}`),
     filingsDue: () => call('/api/admin/filings/due'),
     tickStep: (payload) => send('POST', '/api/filings/step', payload),
     orderReport: ({ tenant, code, period_from }) => call(`/api/filings/report?${qs({ tenant, code, period_from })}`),

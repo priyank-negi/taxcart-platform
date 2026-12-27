@@ -221,7 +221,7 @@ async function loadFilings({ quiet = false } = {}) {
   const f = state.filings;
   if (!quiet) { f.status = 'loading'; f.report = null; f.issueFor = null; paintMain(); }
   try {
-    const [data, due] = await Promise.all([api.filings(tenant.id), isStaff() && state.view === 'filings' ? api.filingsDue() : Promise.resolve(f.due)]);
+    const [data, due] = await Promise.all([api.filings(tenant.id, state.preview), isStaff() && state.view === 'filings' ? api.filingsDue() : Promise.resolve(f.due)]);
     Object.assign(f, { status: 'ready', data, due, tenantId: tenant.id, error: '' });
   } catch (e) {
     if (state.screen !== 'app') return;
@@ -609,8 +609,10 @@ root.addEventListener('click', async (ev) => {
   else if (a === 'nav') { state.view = el.dataset.view; state.password = freshPassword(); admin.notice = null; state.team.notice = null; render(); load(); }
   else if (a === 'toggle-preview') {
     state.preview = !state.preview;
-    if (state.view !== 'returns') state.view = 'sales';
+    state.filings.status = 'idle'; state.filings.report = null;   // the client's version is loaded afresh
+    if (!['returns', 'filings'].includes(state.view)) state.view = 'sales';
     render(); if (state.view === 'sales' && state.report.status !== 'ready') loadReport();
+    if (state.view !== 'returns') loadFilings({ quiet: state.view === 'sales' });
   }
   else if (a === 'drop-pending') { state.returns.pending.splice(Number(el.dataset.index), 1); paintMain(); }
   else if (a === 'clear-pending') { state.returns.pending = []; state.returns.notice = null; paintMain(); }

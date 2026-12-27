@@ -469,11 +469,12 @@ def create_app(settings=None, fetch_summary=engine.fetch_summary, fetch_orders=e
         return out
 
     @app.get("/api/filings")
-    def list_filings(tenant: str, user=Depends(current_user)):
+    def list_filings(tenant: str, as_client: bool = False, user=Depends(current_user)):
+        # as_client: staff previewing the client's screen get exactly what the client would.
         with connect() as conn:
             row = tenant_for(conn, user, tenant)
             return {"tenant": {"id": str(row["id"]), "name": row["name"], "eu_scheme": row["eu_scheme"]},
-                    "filings": filing_schedule(conn, row["id"], row["eu_scheme"], not user["is_staff"])}
+                    "filings": filing_schedule(conn, row["id"], row["eu_scheme"], as_client or not user["is_staff"])}
 
     @app.post("/api/filings/step")
     async def mark_filing_step(request: Request, user=Depends(current_user)):
